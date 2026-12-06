@@ -83,6 +83,8 @@ export interface DownloadedFile {
 export interface Snapshot {
   version: 1;
   extractedAt: string;
+  /** Team keys this snapshot was extracted for; null = every team. (Absent in snapshots from 0.1.0.) */
+  teams?: string[] | null;
   organization: { urlKey: string; name: string };
   users: LinearUser[];
   labels: LinearLabel[];

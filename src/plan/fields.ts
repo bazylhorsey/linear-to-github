@@ -1,5 +1,5 @@
 import type { IssueFieldConfig } from "../config";
-import type { IssueField } from "../github/types";
+import { hasLabel, type GhIssue, type IssueField } from "../github/types";
 import type { LinearIssue } from "../snapshot";
 import type { PlanWarning } from "./ops";
 
@@ -16,6 +16,32 @@ export interface FieldValue {
   fieldId: number;
   name: string;
   value: string | number;
+  /** Label carrying the same information if GitHub drops the value (null for dates, which stay in the footer). */
+  fallbackLabel: string | null;
+}
+
+export function priorityLabel(issue: LinearIssue): string | null {
+  return PRIORITY_NAMES[issue.priority] ? `priority: ${PRIORITY_NAMES[issue.priority]}` : null;
+}
+
+export function estimateLabel(issue: LinearIssue): string | null {
+  return issue.estimate != null ? `estimate: ${issue.estimate}` : null;
+}
+
+/**
+ * Does an existing issue carry each field value, or else its fallback label?
+ * Unknown (the API didn't report field values) counts as yes, so a re-plan
+ * never mass-writes labels it can't prove are missing.
+ */
+export function fieldsSatisfied(issue: GhIssue, fields: FieldValue[]): boolean {
+  return missingFallbackLabels(issue, fields).length === 0;
+}
+
+export function missingFallbackLabels(issue: GhIssue, fields: FieldValue[]): string[] {
+  if (issue.fieldIds === undefined) return [];
+  return fields
+    .filter((f) => f.fallbackLabel && !issue.fieldIds!.includes(f.fieldId) && !hasLabel(issue, f.fallbackLabel))
+    .map((f) => f.fallbackLabel!);
 }
 
 export interface FieldMapper {
@@ -65,20 +91,21 @@ export function fieldMapper(available: IssueField[] | null, cfg: IssueFieldConfi
       const replaced = { priority: false, estimate: false };
       const opt = priorityOption.get(issue.priority);
       if (priority && opt) {
-        fields.push({ fieldId: priority.id, name: priority.name, value: opt });
+        fields.push({ fieldId: priority.id, name: priority.name, value: opt, fallbackLabel: priorityLabel(issue) });
         replaced.priority = true;
       }
       if (effort && issue.estimate != null) {
+        const fallbackLabel = estimateLabel(issue);
         if (effort.dataType === "number") {
-          fields.push({ fieldId: effort.id, name: effort.name, value: issue.estimate });
+          fields.push({ fieldId: effort.id, name: effort.name, value: issue.estimate, fallbackLabel });
           replaced.estimate = true;
         } else if (effort.dataType === "text") {
-          fields.push({ fieldId: effort.id, name: effort.name, value: String(issue.estimate) });
+          fields.push({ fieldId: effort.id, name: effort.name, value: String(issue.estimate), fallbackLabel });
           replaced.estimate = true;
         } else {
           const o = effort.options.find((x) => x.name.toLowerCase() === String(issue.estimate).toLowerCase());
           if (o) {
-            fields.push({ fieldId: effort.id, name: effort.name, value: o.name });
+            fields.push({ fieldId: effort.id, name: effort.name, value: o.name, fallbackLabel });
             replaced.estimate = true;
           } else if (!warnedEffort.has(String(issue.estimate))) {
             warnedEffort.add(String(issue.estimate));
@@ -86,8 +113,8 @@ export function fieldMapper(available: IssueField[] | null, cfg: IssueFieldConfi
           }
         }
       }
-      if (start && issue.startedAt) fields.push({ fieldId: start.id, name: start.name, value: issue.startedAt.slice(0, 10) });
-      if (target && issue.dueDate) fields.push({ fieldId: target.id, name: target.name, value: issue.dueDate });
+      if (start && issue.startedAt) fields.push({ fieldId: start.id, name: start.name, value: issue.startedAt.slice(0, 10), fallbackLabel: null });
+      if (target && issue.dueDate) fields.push({ fieldId: target.id, name: target.name, value: issue.dueDate, fallbackLabel: null });
       return { fields, replaced };
     },
   };

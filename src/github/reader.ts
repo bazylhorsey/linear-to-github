@@ -1,5 +1,5 @@
 import { markFatal, type GitHub } from "./client";
-import type { GhComment, GhIssue, GhRepo, GitHubReader, IssueField } from "./types";
+import type { GhComment, GhIssue, GhRepo, GitHubReader, IssueField, PathIndex } from "./types";
 
 type Json = any;
 
@@ -77,15 +77,36 @@ export class OctokitReader implements GitHubReader {
   async listBlockedByIds(repo: string, issue_number: number) {
     return (await this.all("GET /repos/{owner}/{repo}/issues/{issue_number}/dependencies/blocked_by", { repo, issue_number })).map((i) => i.id as number);
   }
-  async listRepoPaths(repo: string): Promise<Set<string> | null> {
+  async getIssue(repo: string, issue_number: number) {
+    const i = await this.get("GET /repos/{owner}/{repo}/issues/{issue_number}", { repo, issue_number });
+    return i && toIssue(repo, i);
+  }
+  async getComment(repo: string, comment_id: number) {
+    const c = await this.get("GET /repos/{owner}/{repo}/issues/comments/{comment_id}", { repo, comment_id });
+    return c && toComment(repo, c);
+  }
+  async authenticatedLogin() {
+    try {
+      return (await this.gh.request("GET /user")).data.login;
+    } catch (err) {
+      markFatal(err);
+    }
+  }
+  async listRepoPaths(repo: string): Promise<PathIndex | null> {
     const r = await this.getRepo(repo);
     if (!r) return null;
     try {
       const tree = await this.get("GET /repos/{owner}/{repo}/git/trees/{tree_sha}", { repo, tree_sha: r.defaultBranch, recursive: "1" });
-      if (tree?.truncated) throw new Error(`Tree of ${this.owner}/${repo} is too large to list in one request`);
-      return new Set((tree?.tree ?? []).filter((e: Json) => e.type === "blob").map((e: Json) => e.path as string));
+      if (!tree?.truncated) return new Set((tree?.tree ?? []).filter((e: Json) => e.type === "blob").map((e: Json) => e.path as string));
+      // Too big to list recursively (100,000 entries / 7 MB): list the top level
+      // instead. Paths are <sha256>/<name>, so a present directory means the
+      // content is there.
+      const root = await this.get("GET /repos/{owner}/{repo}/git/trees/{tree_sha}", { repo, tree_sha: r.defaultBranch });
+      if (root?.truncated) throw new Error(`${this.owner}/${repo} has too many top-level entries to list`);
+      return new DirIndex(new Set((root?.tree ?? []).filter((e: Json) => e.type === "tree").map((e: Json) => e.path as string)));
     } catch (err) {
-      if ((err as { status?: number }).status === 409) return new Set(); // empty repository
+      // Empty repository (no commits yet): exists, holds nothing. commitFiles makes the first commit.
+      if ((err as { status?: number }).status === 409) return new Set();
       throw err;
     }
   }
@@ -107,5 +128,17 @@ export class OctokitReader implements GitHubReader {
       if (s === 404 || s === 403 || s === 410 || s === 422) return null; // not an org, not enabled, or no access
       markFatal(err);
     }
+  }
+}
+
+/** PathIndex for a repo listed only at the top level: <dir>/<file> counts as present if <dir> is. */
+class DirIndex implements PathIndex {
+  private readonly added = new Set<string>();
+  constructor(private readonly dirs: Set<string>) {}
+  has(path: string) {
+    return this.added.has(path) || this.dirs.has(path.split("/")[0]!);
+  }
+  add(path: string) {
+    this.added.add(path);
   }
 }

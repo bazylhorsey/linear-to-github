@@ -39,6 +39,7 @@ export async function reconcile(
     issues: new Map(),
     comments: new Map(),
     attachmentPaths: target.attachmentsRepo ? await reader.listRepoPaths(target.attachmentsRepo) : null,
+    attachmentsRepoMeta: target.attachmentsRepo ? await reader.getRepo(target.attachmentsRepo) : null,
     duplicateMarkers: [],
     // Any issue carrying a status proves the feature is on. Absence proves nothing.
     statusSupported: issues.some((i) => i.status !== null) ? true : null,

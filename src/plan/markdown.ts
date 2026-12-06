@@ -9,17 +9,21 @@
 
 // ── Hidden markers ───────────────────────────────────────────────────────────
 
-const MARKER_RE = /<!-- linear:([0-9a-f-]{36}) -->/i;
+const MARKER_RE = /<!-- linear:([0-9a-f-]{36}) -->/gi;
 
 export function marker(linearId: string): string {
   return `<!-- linear:${linearId} -->`;
 }
 
-/** Returns the Linear uuid stamped into a GitHub issue/comment body, if any. */
+/**
+ * Returns the Linear uuid stamped into a GitHub issue/comment body, if any.
+ * Ours is always the last one: a description can itself contain a marker
+ * (e.g. text copied from a migrated issue), and that one must not win.
+ */
 export function parseMarker(body: string | null | undefined): string | null {
   if (!body) return null;
-  const m = MARKER_RE.exec(body);
-  return m ? m[1]!.toLowerCase() : null;
+  const all = [...body.matchAll(new RegExp(MARKER_RE))]; // fresh regex: no shared lastIndex
+  return all.length ? all[all.length - 1]![1]!.toLowerCase() : null;
 }
 
 // ── Reference tokens ─────────────────────────────────────────────────────────
@@ -98,6 +102,10 @@ const LINEAR_ISSUE_URL_RE =
   /https:\/\/linear\.app\/[\w-]+\/issue\/([A-Z][A-Z0-9_]*-\d+)(?:\/[\w%-]*)?(?:#[\w-]+)?/g;
 
 export function transformMarkdown(md: string, ctx: TransformContext): string {
+  const names = [...ctx.mentions.keys()].sort((a, b) => b.length - a.length);
+  // Not glued to a preceding word/@, and not continued by a word character, a
+  // hyphen, or ".word" (so "@ann." at the end of a sentence still matches).
+  const mentionRe = names.length ? new RegExp(`(?<![\\w@])@(${names.map(escapeRe).join("|")})(?![\\w-]|\\.\\w)`, "g") : null;
   let out = md.replace(UPLOAD_URL_RE, (url) => ctx.uploadUrls.get(url) ?? url);
 
   out = mapProse(out, (prose) => {
@@ -119,12 +127,10 @@ export function transformMarkdown(md: string, ctx: TransformContext): string {
       return hit ? refToken(hit.uuid, all) : all;
     });
 
-    // 3. Mentions. Longest names first so "Ann Lee" wins over "Ann".
-    const names = [...ctx.mentions.keys()].sort((a, b) => b.length - a.length);
-    for (const name of names) {
-      const re = new RegExp(`(?<![\\w@])@${escapeRe(name)}(?![\\w])`, "g");
-      prose = prose.replace(re, ctx.mentions.get(name)!);
-    }
+    // 3. Mentions, in one pass: a pass per name could re-match inside an
+    //    @login inserted by an earlier pass. Longest names first so "ann.b"
+    //    wins over "ann"; a function replacer so "$&" in a name stays literal.
+    if (mentionRe) prose = prose.replace(mentionRe, (_all, name: string) => ctx.mentions.get(name)!);
 
     return prose.replace(/\u0000(\d+)\u0000/g, (_a, i: string) => urls[Number(i)]!);
   });
@@ -133,6 +139,30 @@ export function transformMarkdown(md: string, ctx: TransformContext): string {
 
 function escapeRe(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Is `text` still exactly what we wrote from `template`, with each reference
+ * in either its unresolved (ENG-1 / Linear URL) or resolved (#12,
+ * owner/repo#12, GitHub URL) form? If not, someone edited it on GitHub and the
+ * cross-reference pass must leave it alone.
+ */
+export function matchesTemplate(template: string, text: string): boolean {
+  const norm = (s: string) => s.replace(/\r\n/g, "\n").trimEnd();
+  const t = norm(template);
+  let pattern = "";
+  let last = 0;
+  for (const m of t.matchAll(tokenRe())) {
+    pattern += escapeRe(t.slice(last, m.index));
+    const [, kind, , extra] = m;
+    pattern +=
+      kind === "ref"
+        ? `(?:${escapeRe(extra!)}|#\\d+|[\\w.-]+/[\\w.-]+#\\d+)`
+        : `(?:${escapeRe(decodeURIComponent(extra!))}|https://github\\.com/[\\w.-]+/[\\w.-]+/issues/\\d+)`;
+    last = m.index! + m[0].length;
+  }
+  pattern += escapeRe(t.slice(last));
+  return new RegExp(`^${pattern}$`).test(norm(text));
 }
 
 /** Bodies GitHub returns may differ in line endings / trailing space. */

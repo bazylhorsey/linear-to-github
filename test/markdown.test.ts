@@ -38,3 +38,18 @@ describe("token helpers", () => {
     }
   });
 });
+
+describe("mentions", () => {
+  it("rewrites each mention once, so a login inserted earlier can't be re-matched", async () => {
+    const { transformMarkdown } = await import("../src/plan/markdown");
+    const mentions = new Map([
+      ["robert", "@bob"],
+      ["bob", "@bjones"],
+      ["johnsmith", "@john-smith"],
+      ["john", "@jdoe"],
+      ["dollar$&", "Dollar $& Sign"],
+    ]);
+    const out = transformMarkdown("cc @robert and @johnsmith, @john. @dollar$&", { ...ctx, mentions });
+    expect(out).toBe("cc @bob and @john-smith, @jdoe. Dollar $& Sign");
+  });
+});

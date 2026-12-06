@@ -1,4 +1,5 @@
 import { realClock, type Clock } from "../github/write-budget";
+import { safeDecode } from "./extract";
 
 export interface LinearClientOptions {
   apiKey: string;
@@ -24,11 +25,20 @@ export class LinearClient {
   async query<T>(query: string, variables: Record<string, unknown> = {}): Promise<T> {
     for (let attempt = 1; ; attempt++) {
       this.requests++;
-      const res = await this.fetch(this.endpoint, {
-        method: "POST",
-        headers: { "content-type": "application/json", authorization: this.o.apiKey },
-        body: JSON.stringify({ query, variables }),
-      });
+      let res: Response;
+      try {
+        res = await this.fetch(this.endpoint, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: this.o.apiKey },
+          body: JSON.stringify({ query, variables }),
+        });
+      } catch (err) {
+        // Network failure (reset, DNS, timeout): retry with backoff rather than losing a long extract.
+        if (attempt > 5) throw err;
+        this.o.log?.(`Linear request failed (${(err as Error).message}); retrying`);
+        await this.clock.sleep(2 ** attempt * 1_000);
+        continue;
+      }
       const json = (await res.json().catch(() => ({}))) as { data?: T; errors?: { message: string; extensions?: { code?: string } }[] };
       const rateLimited = res.status === 429 || json.errors?.some((e) => e.extensions?.code === "RATELIMITED");
       if (rateLimited && attempt <= 10) {
@@ -64,11 +74,18 @@ export class LinearClient {
   /** Download a private upload. uploads.linear.app accepts the same Authorization header as the API. */
   async download(url: string): Promise<{ bytes: Buffer; contentType: string | null; filename: string | null }> {
     for (let attempt = 1; ; attempt++) {
-      const res = await this.fetch(url, { headers: { authorization: this.o.apiKey } });
+      let res: Response;
+      try {
+        res = await this.fetch(url, { headers: { authorization: this.o.apiKey } });
+      } catch (err) {
+        if (attempt > 5) throw err;
+        await this.clock.sleep(2 ** attempt * 1_000);
+        continue;
+      }
       if (res.ok) {
         const cd = res.headers.get("content-disposition");
         const m = cd && /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(cd);
-        return { bytes: Buffer.from(await res.arrayBuffer()), contentType: res.headers.get("content-type"), filename: m ? decodeURIComponent(m[1]!) : null };
+        return { bytes: Buffer.from(await res.arrayBuffer()), contentType: res.headers.get("content-type"), filename: m ? safeDecode(m[1]!) : null };
       }
       if ((res.status === 429 || res.status >= 500) && attempt <= 5) {
         await this.clock.sleep(2 ** attempt * 1_000);

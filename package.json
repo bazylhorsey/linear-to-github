@@ -1,6 +1,6 @@
 {
   "name": "linear-to-github",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Migrate a Linear workspace to GitHub Issues: resumable, idempotent, full-fidelity",
   "type": "module",
   "bin": {

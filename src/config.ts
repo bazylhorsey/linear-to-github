@@ -69,7 +69,33 @@ export function repoForTeam(config: Config, teamKey: string): string {
   return config.teamRepos[teamKey] ?? config.repo;
 }
 
-/** Every repo the migration writes issues to, default first. */
+/** Every repo this run writes issues to, default first. Teams excluded by `teams` don't count. */
 export function targetRepos(config: Config): string[] {
-  return [...new Set([config.repo, ...Object.values(config.teamRepos)])];
+  const teams = new Set(config.teams);
+  const mapped = Object.entries(config.teamRepos)
+    .filter(([team]) => teams.size === 0 || teams.has(team))
+    .map(([, repo]) => repo);
+  return [...new Set([config.repo, ...mapped])];
+}
+
+/**
+ * Defaults ← config file. Nested objects are merged, not replaced: a file that
+ * sets only writeBudget.perMinute must not drop the hourly cap.
+ */
+export function mergeConfig(owner: string, repo: string, fromFile: Partial<Config>): Config {
+  const defaults = defaultConfig(owner, repo);
+  const config: Config = {
+    ...defaults,
+    ...fromFile,
+    owner,
+    repo,
+    attachmentsRepo: fromFile.attachmentsRepo ?? `${repo}-attachments`,
+    teamRepos: { ...(fromFile.teamRepos ?? {}) },
+    issueFields: { ...defaults.issueFields, ...fromFile.issueFields, names: { ...defaults.issueFields.names, ...fromFile.issueFields?.names } },
+    writeBudget: { ...defaults.writeBudget, ...fromFile.writeBudget },
+  };
+  for (const [k, v] of Object.entries(config.writeBudget)) {
+    if (typeof v !== "number" || !Number.isFinite(v) || v < 1) throw new Error(`writeBudget.${k} must be a positive number (got ${JSON.stringify(v)})`);
+  }
+  return config;
 }

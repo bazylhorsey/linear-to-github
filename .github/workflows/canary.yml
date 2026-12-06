@@ -27,6 +27,11 @@ jobs:
     if: vars.L2G_CANARY_ORG != ''
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    defaults:
+      run:
+        # Explicit bash adds -o pipefail (the unspecified default is plain `bash -e`),
+        # so a failing `node … | tee` fails the step.
+        shell: bash
     env:
       GITHUB_TOKEN: ${{ secrets.L2G_CANARY_GITHUB_TOKEN }}
       GH_TOKEN: ${{ secrets.L2G_CANARY_GITHUB_TOKEN }}
@@ -57,7 +62,7 @@ jobs:
       - name: Re-plan is empty (journal)
         run: node dist/cli.js plan --detailed-exitcode --repo "$ORG/$REPO" ${TEAM:+--team "$TEAM"}
 
-      # apply exits non-zero if any op fails (and GitHub runs bash with pipefail)
+      # apply exits non-zero if any op fails; pipefail (above) carries that through tee
       - name: Re-apply without the journal (markers only) changes nothing
         run: |
           mv ".l2g/${ORG}__${REPO}/journal.jsonl" journal.first.jsonl
@@ -69,6 +74,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: canary-${{ github.run_id }}
+          include-hidden-files: true # .l2g/ is a hidden directory
           path: |
             *.txt
             journal.first.jsonl

@@ -44,6 +44,10 @@ export class OctokitWriter implements GitHubWriter {
   async updateIssue(repo: string, issue_number: number, patch: IssuePatch): Promise<GhIssue> {
     return toIssue(repo, await this.send("PATCH /repos/{owner}/{repo}/issues/{issue_number}", { repo, issue_number, ...patch }));
   }
+  async addLabels(repo: string, issue_number: number, labels: string[]): Promise<string[]> {
+    const r = await this.send("POST /repos/{owner}/{repo}/issues/{issue_number}/labels", { repo, issue_number, labels });
+    return (r as { name: string }[]).map((l) => l.name);
+  }
   async createComment(repo: string, issue_number: number, body: string): Promise<GhComment> {
     const c = await this.send("POST /repos/{owner}/{repo}/issues/{issue_number}/comments", { repo, issue_number, body }, { noRetry: true });
     return { ...toComment(repo, c), issueNumber: issue_number, body: c.body ?? body };
@@ -76,7 +80,22 @@ export class OctokitWriter implements GitHubWriter {
   async commitFiles(repo: string, files: NewFile[], message: string) {
     const meta = (await this.gh.request("GET /repos/{owner}/{repo}", { owner: this.owner, repo })).data;
     const branch = meta.default_branch;
-    const ref = (await this.gh.request("GET /repos/{owner}/{repo}/git/ref/{ref}", { owner: this.owner, repo, ref: `heads/${branch}` })).data;
+    const getRef = async () => (await this.gh.request("GET /repos/{owner}/{repo}/git/ref/{ref}", { owner: this.owner, repo, ref: `heads/${branch}` })).data;
+    let ref;
+    try {
+      ref = await getRef();
+    } catch (err) {
+      // 409: the repo exists but has no commits (e.g. created by hand without a
+      // README), and the Git Data API can't build on nothing. Make a first commit.
+      if ((err as { status?: number }).status !== 409) throw err;
+      await this.send("PUT /repos/{owner}/{repo}/contents/{path}", {
+        repo,
+        path: "README.md",
+        message: "Initialize attachments repository",
+        content: Buffer.from("# Attachments migrated from Linear\n").toString("base64"),
+      });
+      ref = await getRef();
+    }
     const parent = (await this.gh.request("GET /repos/{owner}/{repo}/git/commits/{commit_sha}", { owner: this.owner, repo, commit_sha: ref.object.sha })).data;
     const tree = [];
     for (const f of files) {

@@ -12,10 +12,10 @@ describe("issue field mapping", () => {
     const m = fieldMapper(ORG_FIELDS, cfg);
     expect(m.map(eng1())).toEqual({
       fields: [
-        { fieldId: 1, name: "Priority", value: "High" },
-        { fieldId: 2, name: "Effort", value: 5 },
-        { fieldId: 3, name: "Start date", value: "2026-01-10" },
-        { fieldId: 4, name: "Target date", value: "2026-12-01" },
+        { fieldId: 1, name: "Priority", value: "High", fallbackLabel: "priority: high" },
+        { fieldId: 2, name: "Effort", value: 5, fallbackLabel: "estimate: 5" },
+        { fieldId: 3, name: "Start date", value: "2026-01-10", fallbackLabel: null },
+        { fieldId: 4, name: "Target date", value: "2026-12-01", fallbackLabel: null },
       ],
       replaced: { priority: true, estimate: true },
     });
@@ -30,14 +30,14 @@ describe("issue field mapping", () => {
   it("matches P0–P3 style options, honours explicit priorityOptions, and warns on gaps", () => {
     const pFields: IssueField[] = [{ id: 1, name: "priority", dataType: "single_select", options: ["P0", "P1", "P2"].map((name, i) => ({ id: i, name })) }];
     const m = fieldMapper(pFields, cfg);
-    expect(m.map(eng1()).fields).toEqual([{ fieldId: 1, name: "priority", value: "P1" }]);
+    expect(m.map(eng1()).fields).toEqual([{ fieldId: 1, name: "priority", value: "P1", fallbackLabel: "priority: high" }]);
     const low = { ...eng1(), priority: 4 };
     expect(m.map(low).replaced.priority).toBe(false); // no P3 option → label
     expect(m.warnings.map((w) => w.message).join("\n")).toMatch(/matches Linear priority "low"/);
     expect(m.warnings.map((w) => w.message).join("\n")).toMatch(/no "Effort" issue field/);
 
     const custom = fieldMapper(pFields, { ...cfg, priorityOptions: { "4": "P2" } });
-    expect(custom.map(low).fields).toEqual([{ fieldId: 1, name: "priority", value: "P2" }]);
+    expect(custom.map(low).fields).toEqual([{ fieldId: 1, name: "priority", value: "P2", fallbackLabel: "priority: low" }]);
   });
 
   it("supports single-select Effort and rejects wrong field types", () => {
@@ -46,7 +46,7 @@ describe("issue field mapping", () => {
       { id: 4, name: "Target date", dataType: "text", options: [] },
     ];
     const m = fieldMapper(fields, cfg);
-    expect(m.map(eng1()).fields).toEqual([{ fieldId: 2, name: "Effort", value: "5" }]);
+    expect(m.map(eng1()).fields).toEqual([{ fieldId: 2, name: "Effort", value: "5", fallbackLabel: "estimate: 5" }]);
     expect(m.map({ ...eng1(), estimate: 8 }).replaced.estimate).toBe(false);
     expect(m.warnings.map((w) => w.message).join("\n")).toMatch(/"Target date" is text, expected date/);
   });

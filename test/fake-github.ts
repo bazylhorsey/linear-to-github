@@ -5,7 +5,7 @@ type FakeIssue = GhIssue & { title: string; milestone?: number; duplicateOf?: nu
 interface FakeRepo {
   meta: GhRepo;
   labels: { name: string; color: string }[];
-  milestones: { title: string; number: number; state: string }[];
+  milestones: { title: string; number: number; state: string; dueOn?: string }[];
   issues: FakeIssue[];
   comments: GhComment[];
   subIssues: Map<number, number[]>; // parent number → child ids
@@ -32,6 +32,10 @@ export class FakeGitHub implements GitHubReader, GitHubWriter {
   issueFields: IssueField[] | null = null;
   /** Whether the API accepts field values (false = silently dropped). */
   fieldsEnabled = true;
+  /** The token's user. */
+  login = "migrator";
+  /** Called after each issue is created, e.g. to mimic a workflow labelling new issues behind our back. */
+  afterCreate: ((repo: string, issue: FakeIssue) => void) | null = null;
 
   readonly repos = new Map<string, FakeRepo>();
   private nextId = 1000;
@@ -39,13 +43,14 @@ export class FakeGitHub implements GitHubReader, GitHubWriter {
   constructor(
     readonly owner = "acme",
     repoNames: string[] = ["app"],
+    readonly ownerType: "Organization" | "User" = "Organization",
   ) {
     for (const n of repoNames) this.addRepo(n, false);
   }
 
-  private addRepo(name: string, withFiles: boolean) {
+  addRepo(name: string, withFiles: boolean, visibility = "private") {
     this.repos.set(name, {
-      meta: { id: this.nextId++, private: true, visibility: "private", ownerType: "Organization", defaultBranch: "main" },
+      meta: { id: this.nextId++, private: visibility !== "public", visibility, ownerType: this.ownerType, defaultBranch: "main" },
       labels: [],
       milestones: [],
       issues: [],
@@ -124,6 +129,17 @@ export class FakeGitHub implements GitHubReader, GitHubWriter {
     const r = this.repos.get(repo);
     return r ? new Set(r.files?.keys() ?? []) : null;
   }
+  async getIssue(repo: string, number: number) {
+    const i = this.repos.get(repo)?.issues.find((x) => x.number === number);
+    return i ? this.view(repo, i) : null;
+  }
+  async getComment(repo: string, id: number) {
+    const c = this.repos.get(repo)?.comments.find((x) => x.id === id);
+    return c ? { ...c } : null;
+  }
+  async authenticatedLogin() {
+    return this.login;
+  }
   async isAssignable(_repo: string, login: string) {
     return login !== "outsider";
   }
@@ -139,12 +155,12 @@ export class FakeGitHub implements GitHubReader, GitHubWriter {
       r.labels.push({ name, color });
     });
   }
-  createMilestone(repo: string, m: { title: string; state: "open" | "closed" }) {
+  createMilestone(repo: string, m: { title: string; state: "open" | "closed"; due_on?: string }) {
     return this.write(() => {
       const r = this.r(repo);
       if (r.milestones.some((x) => x.title === m.title)) throw Object.assign(new Error("already_exists"), { status: 422 });
       const number = r.milestones.length + 1;
-      r.milestones.push({ title: m.title, number, state: m.state });
+      r.milestones.push({ title: m.title, number, state: m.state, ...(m.due_on ? { dueOn: m.due_on } : {}) });
       return { number };
     });
   }
@@ -177,18 +193,31 @@ export class FakeGitHub implements GitHubReader, GitHubWriter {
       };
       if (issue.assignees.length) issue.status = "Todo"; // assigning bumps Backlog → Todo
       r.issues.push(issue);
-      return this.view(repo, issue);
+      const view = this.view(repo, issue);
+      this.afterCreate?.(repo, issue);
+      return view;
     });
   }
   updateIssue(repo: string, number: number, p: IssuePatch) {
     return this.write(() => {
       const issue = this.r(repo).issues.find((i) => i.number === number);
       if (!issue) throw Object.assign(new Error("Not Found"), { status: 404 });
-      if (p.status !== undefined && this.supportsStatus) issue.status = p.status; // silently ignored otherwise
+      if (p.status !== undefined && this.supportsStatus) {
+        // "Setting a status also updates state and state_reason as needed." (silently ignored without statuses)
+        issue.status = p.status;
+        const implied: Record<string, string> = { Done: "completed", "Not planned": "not_planned", Duplicate: "duplicate" };
+        if (implied[p.status]) {
+          issue.state = "closed";
+          issue.stateReason = implied[p.status]!;
+        } else if (issue.state === "closed") {
+          issue.state = "open";
+          issue.stateReason = "reopened";
+        }
+      }
       if (p.body !== undefined) issue.body = p.body ?? "";
-      if (p.state) {
-        if (p.state !== issue.state) issue.stateReason = p.state === "closed" ? (p.state_reason ?? "completed") : "reopened";
-        else if (p.state === "closed" && p.state_reason) issue.stateReason = p.state_reason;
+      // "state_reason: Ignored unless state is changed."
+      if (p.state && p.state !== issue.state) {
+        issue.stateReason = p.state === "closed" ? (p.state_reason ?? "completed") : "reopened";
         issue.state = p.state;
       }
       if (p.duplicate_issue_id !== undefined) issue.duplicateOf = p.duplicate_issue_id;
@@ -197,6 +226,18 @@ export class FakeGitHub implements GitHubReader, GitHubWriter {
         issue.labels = [...p.labels];
       }
       return this.view(repo, issue);
+    });
+  }
+  addLabels(repo: string, number: number, labels: string[]) {
+    return this.write(() => {
+      const r = this.r(repo);
+      const issue = r.issues.find((i) => i.number === number);
+      if (!issue) throw Object.assign(new Error("Not Found"), { status: 404 });
+      for (const l of labels) {
+        this.ensureLabel(r, l);
+        if (!issue.labels.some((x) => x.toLowerCase() === l.toLowerCase())) issue.labels.push(l);
+      }
+      return [...issue.labels];
     });
   }
   createComment(repo: string, issueNumber: number, body: string) {
@@ -227,8 +268,12 @@ export class FakeGitHub implements GitHubReader, GitHubWriter {
       r.blockedBy.set(n, [...b, blockerId]);
     });
   }
-  createRepo(name: string) {
-    return this.write(() => this.addRepo(name, true));
+  createdRepos: { name: string; private: boolean; visibility: string }[] = [];
+  createRepo(name: string, opts: { private: boolean; visibility: string; org: boolean }) {
+    return this.write(() => {
+      this.createdRepos.push({ name, private: opts.private, visibility: opts.visibility });
+      this.addRepo(name, true, opts.visibility);
+    });
   }
   async commitFiles(repo: string, files: NewFile[]) {
     // blobs + tree + commit are invisible until the ref update (the last write)
@@ -271,7 +316,7 @@ export class FakeGitHub implements GitHubReader, GitHubWriter {
         name,
         {
           labels: r.labels.map((l) => l.name).sort(),
-          milestones: r.milestones.map((m) => `${m.number}:${m.title}:${m.state}`),
+          milestones: r.milestones.map((m) => `${m.number}:${m.title}:${m.state}:${m.dueOn ?? ""}`),
           issues: r.issues.map(({ id: _id, ...i }) => ({ ...i, duplicateOf: i.duplicateOf && ref.get(i.duplicateOf) })),
           comments: r.comments.map(({ id: _id, ...c }) => c),
           subIssues: [...r.subIssues].map(([p, kids]) => [p, kids.map((k) => ref.get(k))]),

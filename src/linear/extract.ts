@@ -22,6 +22,22 @@ export function filePath(dir: string, sha256: string) {
   return join(dir, "files", sha256);
 }
 
+/** decodeURIComponent that keeps the raw text when it isn't valid %-encoding (a literal "%" in a filename). */
+export function safeDecode(s: string): string {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
+/** Does a cached snapshot hold every team this run wants? */
+export function snapshotCovers(snapshot: Snapshot, teams: string[]): boolean {
+  if (snapshot.teams === undefined) return false; // 0.1.0 snapshot: unknown, re-extract
+  if (snapshot.teams === null) return true; // all teams
+  return teams.length > 0 && teams.every((t) => snapshot.teams!.includes(t));
+}
+
 export function loadSnapshot(dir: string): Snapshot | null {
   const p = snapshotPath(dir);
   return existsSync(p) ? (JSON.parse(readFileSync(p, "utf8")) as Snapshot) : null;
@@ -48,7 +64,13 @@ export async function extract(o: ExtractOptions): Promise<Snapshot> {
 
   const filter = o.teams.length ? { team: { key: { in: o.teams } } } : undefined;
   const issues: LinearIssue[] = [];
+  let trashed = 0;
   for await (const n of client.paginate<Json>(Q.ISSUES, (d) => d.issues, { filter })) {
+    // Deleted in Linear (still in the 30-day trash): don't resurrect it on GitHub.
+    if (n.trashed) {
+      trashed++;
+      continue;
+    }
     let comments: Json[] = n.comments.nodes;
     for (let page = n.comments.pageInfo; page.hasNextPage; ) {
       const more = (await client.query<Json>(Q.ISSUE_COMMENTS, { id: n.id, after: page.endCursor })).issue.comments;
@@ -94,7 +116,7 @@ export async function extract(o: ExtractOptions): Promise<Snapshot> {
     });
     if (issues.length % 250 === 0) log(`Linear: ${issues.length} issues read…`);
   }
-  log(`Linear: ${issues.length} issues (including archived), ${client.requests} requests`);
+  log(`Linear: ${issues.length} issues (including archived; ${trashed} deleted ones skipped), ${client.requests} requests`);
 
   // Files: everything on uploads.linear.app referenced from bodies or comments.
   const known = new Map((previous?.files ?? []).map((f) => [f.url, f]));
@@ -111,7 +133,7 @@ export async function extract(o: ExtractOptions): Promise<Snapshot> {
       const { bytes, contentType, filename } = await client.download(url);
       const sha256 = createHash("sha256").update(bytes).digest("hex");
       writeFileSync(filePath(dir, sha256), bytes);
-      files.push({ url, sha256, filename: filename ?? (decodeURIComponent(basename(new URL(url).pathname)) || "file"), size: bytes.length, contentType });
+      files.push({ url, sha256, filename: filename ?? (safeDecode(basename(new URL(url).pathname)) || "file"), size: bytes.length, contentType });
       downloaded++;
     } catch (err) {
       log(`warning: ${(err as Error).message}`);
@@ -119,7 +141,7 @@ export async function extract(o: ExtractOptions): Promise<Snapshot> {
   }
   log(`Linear: ${urls.size} attachments (${downloaded} downloaded, ${files.length - downloaded} cached)`);
 
-  const snapshot: Snapshot = { version: 1, extractedAt: new Date().toISOString(), organization, users, labels, projects, cycles, issues, files };
+  const snapshot: Snapshot = { version: 1, extractedAt: new Date().toISOString(), teams: o.teams.length ? [...o.teams].sort() : null, organization, users, labels, projects, cycles, issues, files };
   const tmp = snapshotPath(dir) + ".tmp";
   writeFileSync(tmp, JSON.stringify(snapshot));
   renameSync(tmp, snapshotPath(dir));

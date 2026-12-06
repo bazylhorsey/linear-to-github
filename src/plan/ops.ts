@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 /**
  * The plan: an ordered list of idempotent "ensure" operations. Each op has a
  * stable id derived from Linear ids, so the journal and plan.json line up
@@ -56,10 +58,8 @@ export type Op =
       labels: string[];
       assignees: string[];
       milestone: string | null;
-      /** Org issue field values (priority, effort, dates). */
-      fields: { fieldId: number; name: string; value: string | number }[];
-      /** Labels to add instead if GitHub drops the field values. */
-      fieldFallbackLabels: string[];
+      /** Org issue field values (priority, effort, dates), each with the label to use instead if GitHub drops it. */
+      fields: { fieldId: number; name: string; value: string | number; fallbackLabel: string | null }[];
     }
   | { kind: "ensureComment"; id: `comment:${string}`; linearId: string; issue: string; body: string }
   | { kind: "ensureSubIssue"; id: `subissue:${string}`; parent: string; child: string }
@@ -91,6 +91,8 @@ export interface PlanWarning {
     | "missing-file"
     | "label-truncated"
     | "attachments-access"
+    | "attachments-visibility"
+    | "sub-issue-limit"
     | "issue-fields";
   message: string;
   linear?: string;
@@ -105,4 +107,18 @@ export interface Plan {
   counts: Record<string, number>;
   writes: number;
   eta: { hours: number; perHour: number; perMinute: number };
+}
+
+/** Content hash of an op: a journal entry only counts while the planned op is unchanged (e.g. after --refresh). */
+export function opHash(op: Op): string {
+  return createHash("sha256").update(JSON.stringify(op)).digest("hex").slice(0, 16);
+}
+
+/** Journaled op id → hash of the op as it was applied (null for entries written before hashes existed). */
+export type DoneIndex = ReadonlyMap<string, string | null>;
+
+export function isDone(done: DoneIndex, op: Op): boolean {
+  if (!done.has(op.id)) return false;
+  const hash = done.get(op.id);
+  return hash == null || hash === opHash(op);
 }
