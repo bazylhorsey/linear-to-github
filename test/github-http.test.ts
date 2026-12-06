@@ -89,6 +89,7 @@ describe("GitHub HTTP adapter", () => {
     );
     const w = new OctokitWriter(gh(), "acme", budget());
     const created = await w.createIssue("app", { title: "t", body: "b", labels: [], assignees: [], issue_field_values: [{ field_id: 7, value: "High" }] });
+    // Documented REST formats: single_select by option *name* (not id), dates as YYYY-MM-DD.
     expect(sent.issue_field_values).toEqual([{ field_id: 7, value: "High" }]);
     expect(created.fieldIds).toEqual([7]);
     expect((await w.updateIssue("app", 8, { status: "In review" })).status).toBe("In review");

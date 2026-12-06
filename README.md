@@ -73,7 +73,7 @@ All of it lives under `.l2g/<owner>__<repo>/`:
 - **The legacy issue-import API** (one request per issue + comments, no notifications) isn't used: it's documented only in a gist. With the normal API, large migrations take ~500 writes an hour.
 - All target repos must share one owner (GitHub requires it for sub-issues).
 - Threaded comment replies are flattened, in chronological order, marked "(thread reply)".
-- Issue field values are sent as option names and `YYYY-MM-DD` dates; GitHub's docs don't pin down the format for single-select and date fields, so apply checks the response and falls back to labels if they don't stick.
+- Issue field values follow GitHub's documented REST formats (single-select by option name, dates as `YYYY-MM-DD`, numbers as numbers). Apply still checks the response and falls back to labels if they don't stick, since GitHub drops values silently where fields aren't enabled.
 
 ## Development
 
