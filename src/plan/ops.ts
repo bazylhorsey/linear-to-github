@@ -35,7 +35,7 @@ export interface PlannedFile {
 export type Op =
   | { kind: "ensureAttachmentRepo"; id: "attachments:repo"; name: string }
   /** id is derived from the batch's paths: batches are re-cut on every plan (only missing files), so a positional id would be reused for different files. */
-  | { kind: "ensureFiles"; id: `files:${string}`; files: PlannedFile[] }
+  | { kind: "ensureFiles"; id: `files:${string}`; /** The attachments repo: part of the op's hash, so switching repos re-uploads there. */ repo: string; files: PlannedFile[] }
   | { kind: "ensureLabel"; id: `label:${string}`; repo: string; name: string; color: string; description: string }
   | {
       kind: "ensureMilestone";
