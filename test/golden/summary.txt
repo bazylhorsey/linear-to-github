@@ -1,0 +1,20 @@
+Plan for acme/app:
+       8  labels
+       1  milestones
+       1  attachments repo
+       1  attachment commits (2 files)
+       6  issues
+       3  comments
+       2  sub-issue links
+       1  blocked-by links
+       4  issue cross-reference rewrites (up to)
+       1  comment cross-reference rewrites (up to)
+       6  status updates
+
+Writes: ~38 at 500/hour and 80/min → ETA under a minute
+
+Warnings (4):
+  [attachments-access] Will create acme/app-attachments with the same visibility as app. Collaborator/team access is not copied; grant it to match the main repo.
+  [unmapped-user] Linear user "Carol Poe" (carol@acme.test) has no GitHub login in userMap; their issues will be unassigned
+  [unassignable-user] GitHub user "bob-gh" can't be assigned in acme/app; their issues there will be unassigned
+  [status-detection] Couldn't confirm native issue status (public preview) from existing issues; it will be tried on the first status write, falling back to open/closed + state_reason + a label if GitHub ignores it
