@@ -2,12 +2,14 @@ import { describe, expect, it } from "vitest";
 import type { Config } from "../src/config";
 import { memoryJournal } from "../src/state/journal";
 import { FakeGitHub } from "./fake-github";
-import { migrate, ORG_FIELDS, testConfig } from "./helpers";
+import type { Snapshot } from "../src/snapshot";
+import { manyFilesFixture, migrate, ORG_FIELDS, testConfig } from "./helpers";
 
 interface Scenario {
   name: string;
   repos: string[];
   config: Config;
+  snapshot?: Snapshot;
   setup?: (gh: FakeGitHub) => void;
 }
 
@@ -16,6 +18,8 @@ const scenarios: Scenario[] = [
   { name: "statuses unavailable (GitHub ignores status)", repos: ["app"], config: testConfig(), setup: (gh) => (gh.supportsStatus = false) },
   { name: "org issue fields", repos: ["app"], config: testConfig(), setup: (gh) => (gh.issueFields = ORG_FIELDS) },
   { name: "fan-out: OPS team to its own repo", repos: ["app", "ops"], config: testConfig({ teamRepos: { OPS: "ops" } }) },
+  // More files than fit in one commit, so a crash can land between attachment batches.
+  { name: "many attachments (3 commits)", repos: ["app"], config: testConfig(), snapshot: manyFilesFixture(60) },
 ];
 
 function fresh(s: Scenario) {
@@ -26,7 +30,7 @@ function fresh(s: Scenario) {
 
 describe.each(scenarios)("crash and resume: $name", async (s) => {
   const gh0 = fresh(s);
-  const { result: r0 } = await migrate(gh0, memoryJournal(), s.config);
+  const { result: r0 } = await migrate(gh0, memoryJournal(), s.config, s.snapshot);
   const base = { state: gh0.observable(), writes: gh0.writes };
 
   it("uninterrupted run succeeds", () => {
@@ -42,10 +46,10 @@ describe.each(scenarios)("crash and resume: $name", async (s) => {
         const gh = fresh(s);
         let journal = memoryJournal();
         gh.crashAfterWrite = k;
-        await expect(migrate(gh, journal, s.config), `k=${k}`).rejects.toThrow(/simulated crash/);
+        await expect(migrate(gh, journal, s.config, s.snapshot), `k=${k}`).rejects.toThrow(/simulated crash/);
         gh.crashAfterWrite = null;
         if (!keepJournal) journal = memoryJournal();
-        const { result } = await migrate(gh, journal, s.config);
+        const { result } = await migrate(gh, journal, s.config, s.snapshot);
         expect(result.failures, `k=${k}`).toEqual([]);
         expect(gh.observable(), `k=${k}`).toEqual(base.state);
       }
@@ -55,19 +59,41 @@ describe.each(scenarios)("crash and resume: $name", async (s) => {
   it("a completed migration re-runs with zero writes, with or without the journal", async () => {
     const gh = fresh(s);
     const journal = memoryJournal();
-    await migrate(gh, journal, s.config);
+    await migrate(gh, journal, s.config, s.snapshot);
     const before = gh.writes;
-    await migrate(gh, journal, s.config);
+    await migrate(gh, journal, s.config, s.snapshot);
     expect(gh.writes).toBe(before);
     // Without the journal, only links remain in the plan (they can't be checked
     // without a read per link); apply checks each one with a read and writes nothing.
-    const { plan } = await migrate(gh, memoryJournal(), s.config);
+    const { plan } = await migrate(gh, memoryJournal(), s.config, s.snapshot);
     expect(new Set(plan.ops.map((o) => o.kind))).toEqual(new Set(["ensureSubIssue", "ensureBlockedBy"]));
     expect(gh.writes).toBe(before);
   });
 });
 
 describe("apply details", () => {
+  it("re-creates a deleted issue with its status, links and references on the next run", async () => {
+    const gh = new FakeGitHub();
+    const journal = memoryJournal();
+    await migrate(gh, journal);
+    const app = gh.repos.get("app")!;
+    const eng3 = app.issues.find((i) => i.title === "Fix session store")!;
+    gh.deleteIssue("app", eng3.number); // someone deletes a migrated issue
+
+    const { result } = await migrate(gh, journal);
+    expect(result.failures).toEqual([]);
+    const again = app.issues.find((i) => i.title === "Fix session store")!;
+    expect(again.number).not.toBe(eng3.number);
+    expect(again).toMatchObject({ status: "Backlog", assignees: ["bob-gh"] });
+    expect(app.comments.filter((c) => c.issueNumber === again.number)).toHaveLength(1);
+    const eng1 = app.issues.find((i) => i.title === "Epic: login revamp")!;
+    expect(app.blockedBy.get(eng1.number)).toEqual([again.id]); // ENG-3 blocks ENG-1
+    expect(eng1.body).toContain(`tracked in #${again.number}`);
+    expect(eng1.body).not.toContain(`#${eng3.number} `);
+    const dup = app.issues.find((i) => i.title === "Fix session store (again)")!;
+    expect(dup.duplicateOf).toBe(again.id);
+  });
+
   it("an ambiguous 502 on create doesn't duplicate the issue", async () => {
     const probe = new FakeGitHub();
     const { plan } = await migrate(probe, memoryJournal());

@@ -256,8 +256,13 @@ export async function apply(o: ApplyOptions): Promise<ApplyResult> {
   async function ensureState(op: Op & { kind: "ensureState" }): Promise<OpResult> {
     let issue = issueOf(op.issue, "issue");
     const t = op.target;
-    if (stateSatisfied(issue, t, result.nativeStatus === true)) return { writes: 0 };
     const dup = t.duplicateOf ? issueOf(t.duplicateOf, "duplicate target") : null;
+    // An existing duplicate whose original was (re)created in this run still points at
+    // the old original; "closed as duplicate" alone can't show that, so re-send it.
+    // (Native status only: without it, GitHub ignores duplicate_issue_id unless the
+    // state changes, and reopening + re-closing would notify watchers.)
+    const retarget = !!dup && preexisting.has(op.issue) && !preexisting.has(t.duplicateOf!);
+    if (!(retarget && result.nativeStatus !== false) && stateSatisfied(issue, t, result.nativeStatus === true)) return { writes: 0 };
     const closing =
       t.state === "closed"
         ? { state: "closed" as const, state_reason: t.stateReason, ...(dup ? { duplicate_issue_id: dup.id } : {}) }
@@ -328,16 +333,55 @@ function describe(op: Op): string {
 }
 
 /**
- * Journal entries whose GitHub object no longer exists (someone deleted the
- * issue) shouldn't count as done; reconcile is the source of truth.
+ * The journal is a fast path, not the source of truth: an entry only counts
+ * as done if what it created still exists in the reconciled repos.
+ *
+ * If a migrated issue or comment has been deleted since, it will be created
+ * again with a new number, so every link, cross-reference rewrite and status
+ * that pointed at the old one is stale too. In that case those ops are all
+ * re-verified (each is an idempotent "ensure"; ones already satisfied cost no
+ * writes). The same goes for attachment batches if the attachments repo is gone.
  */
 export function effectiveDone(journal: Journal, state: MigrationState): Set<string> {
+  const kindOf = (id: string) => id.slice(0, id.indexOf(":"));
+  const splitRepo = (rest: string): [string, string] => {
+    const i = rest.indexOf(":");
+    return [rest.slice(0, i), rest.slice(i + 1)];
+  };
+  const stillExists = (id: string): boolean => {
+    const rest = id.slice(id.indexOf(":") + 1);
+    switch (kindOf(id)) {
+      case "issue":
+        return state.issues.has(rest);
+      case "comment":
+        return state.comments.has(rest);
+      case "label": {
+        const [repo, key] = splitRepo(rest);
+        return !!state.repos.get(repo)?.labels.has(key);
+      }
+      case "milestone": {
+        const [repo, title] = splitRepo(rest);
+        return !!state.repos.get(repo)?.milestones.has(title);
+      }
+      case "attachments":
+        return state.attachmentPaths !== null;
+      default:
+        return true;
+    }
+  };
+
+  const ids = journal.entries().map((e) => e.op);
+  const gone = ids.filter((id) => !stillExists(id));
+  const objectsGone = gone.some((id) => kindOf(id) === "issue" || kindOf(id) === "comment");
+  const attachmentsGone = gone.includes("attachments:repo");
+  const dependsOnObjects = new Set(["subissue", "blockedby", "body", "commentbody", "state"]);
+
   const done = new Set<string>();
-  for (const e of journal.entries()) {
-    const [kind, uuid] = e.op.split(":");
-    if (kind === "issue" && uuid && !state.issues.has(uuid)) continue;
-    if (kind === "comment" && uuid && !state.comments.has(uuid)) continue;
-    done.add(e.op);
+  for (const id of ids) {
+    if (!stillExists(id)) continue;
+    if (objectsGone && dependsOnObjects.has(kindOf(id))) continue;
+    if (attachmentsGone && kindOf(id) === "files") continue;
+    done.add(id);
   }
   return done;
 }

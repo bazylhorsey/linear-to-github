@@ -41,9 +41,25 @@ export function createGitHub(o: ClientOptions): GitHub {
   });
 }
 
-/** 401s and missing scopes can't be fixed by retrying; abort the run. */
+/**
+ * Errors that retrying op after op can't fix abort the run instead of failing
+ * every remaining op (which, paced by the write budget, could take hours):
+ *  - 401: bad token
+ *  - 403: missing permission, or a rate limit still refusing after the
+ *    throttling plugin's retries (GitHub warns that pressing on can get an
+ *    integration banned). Re-running apply later resumes where this stopped.
+ */
 export function markFatal(err: unknown): never {
   const status = (err as { status?: number }).status;
-  if (status === 401) Object.assign(err as object, { fatal: true, message: `GitHub rejected the token (401). ${(err as Error).message}` });
+  const message = (err as Error).message;
+  if (status === 401) Object.assign(err as object, { fatal: true, message: `GitHub rejected the token (401). ${message}` });
+  if (status === 403) {
+    Object.assign(err as object, {
+      fatal: true,
+      message: /rate limit/i.test(message)
+        ? `GitHub is still rate limiting after repeated retries (403): ${message}. Wait a while, then re-run apply to resume.`
+        : `GitHub refused the request (403): ${message}. Check the token's permissions for this repository, then re-run apply to resume.`,
+    });
+  }
   throw err;
 }

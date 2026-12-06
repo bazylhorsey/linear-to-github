@@ -11,6 +11,7 @@ interface FakeRepo {
   subIssues: Map<number, number[]>; // parent number → child ids
   blockedBy: Map<number, number[]>; // issue number → blocker ids
   files: Map<string, Buffer> | null; // git contents (attachments repo)
+  nextNumber: number; // GitHub never reuses issue numbers
 }
 
 /**
@@ -52,6 +53,7 @@ export class FakeGitHub implements GitHubReader, GitHubWriter {
       subIssues: new Map(),
       blockedBy: new Map(),
       files: withFiles ? new Map([["README.md", Buffer.from("# attachments\n")]]) : null,
+      nextNumber: 1,
     });
   }
 
@@ -157,7 +159,7 @@ export class FakeGitHub implements GitHubReader, GitHubWriter {
         if (this.fieldsEnabled) fields[v.field_id] = v.value;
       }
       for (const l of i.labels) this.ensureLabel(r, l);
-      const number = r.issues.length + 1;
+      const number = r.nextNumber++;
       const issue: FakeIssue = {
         repo,
         id: this.nextId++,
@@ -236,6 +238,20 @@ export class FakeGitHub implements GitHubReader, GitHubWriter {
       r.files ??= new Map();
       for (const f of files) r.files.set(f.path, f.content);
     });
+  }
+
+  /** What an admin deleting an issue in the UI does: the issue, its comments and its relationships go. */
+  deleteIssue(repo: string, number: number) {
+    const r = this.r(repo);
+    const issue = r.issues.find((i) => i.number === number)!;
+    r.issues = r.issues.filter((i) => i !== issue);
+    r.comments = r.comments.filter((c) => c.issueNumber !== number);
+    for (const rr of this.repos.values()) {
+      rr.subIssues.delete(number);
+      for (const [k, v] of rr.subIssues) rr.subIssues.set(k, v.filter((id) => id !== issue.id));
+      rr.blockedBy.delete(number);
+      for (const [k, v] of rr.blockedBy) rr.blockedBy.set(k, v.filter((id) => id !== issue.id));
+    }
   }
 
   private ensureLabel(r: FakeRepo, name: string) {

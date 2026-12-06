@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { repoForTeam, targetRepos, type Config } from "../config";
 import { renderIn } from "../github/refs";
 import type { MigrationState } from "../github/types";
@@ -136,7 +137,10 @@ export function plan(input: PlanInput): Plan {
   let batch: PlannedFile[] = [];
   let batchBytes = 0;
   const flush = () => {
-    if (batch.length) attachmentOps.push({ kind: "ensureFiles", id: `files:${attachmentOps.filter((o) => o.kind === "ensureFiles").length}`, files: batch });
+    if (batch.length) {
+      const digest = createHash("sha256").update(batch.map((f) => f.path).join("\n")).digest("hex").slice(0, 16);
+      attachmentOps.push({ kind: "ensureFiles", id: `files:${digest}`, files: batch });
+    }
     batch = [];
     batchBytes = 0;
   };
@@ -164,7 +168,7 @@ export function plan(input: PlanInput): Plan {
     const limit = MAX_BODY - 2_000;
     if (body.length <= limit) return body;
     warnings.push({ code: "body-truncated", linear, message: `${linear}: body is ${body.length} characters; truncated to fit GitHub's 65,536 limit` });
-    return `${body.slice(0, limit)}\n\n_…truncated during migration; see the original in Linear._`;
+    return `${truncate(body, limit)}\n\n_…truncated during migration; see the original in Linear._`;
   };
 
   /**
@@ -279,7 +283,9 @@ export function plan(input: PlanInput): Plan {
     const target = targetState(issue, byIdentifier);
     const op: Op = { kind: "ensureState", id: `state:${issue.id}`, issue: issue.id, target };
     const existing = state?.issues.get(issue.id);
-    if (existing && stateSatisfied(existing, target, nativeExpected)) continue;
+    // If the issue it duplicates is about to be (re)created, the existing duplicate link is stale.
+    const originalPending = !!target.duplicateOf && !state?.issues.has(target.duplicateOf);
+    if (existing && !originalPending && stateSatisfied(existing, target, nativeExpected)) continue;
     (target.duplicateOf ? dupOps : stateOps).push(op);
   }
 
@@ -336,6 +342,13 @@ export function targetState(issue: LinearIssue, byIdentifier: Map<string, Linear
     case "canceled":
       return { ...base, state: "closed", stateReason: "not_planned", status: "Not planned" };
   }
+}
+
+/** Cut at `limit` without leaving half a reference token or half a surrogate pair. */
+export function truncate(s: string, limit: number): string {
+  let out = s.slice(0, limit);
+  if (/[\uD800-\uDBFF]$/.test(out)) out = out.slice(0, -1);
+  return out.replace(/\{\{l2g:[^}]*\}?$/, "");
 }
 
 function safeFilename(name: string): string {
