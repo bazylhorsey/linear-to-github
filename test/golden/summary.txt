@@ -14,7 +14,7 @@ Plan for acme/app:
 Writes: ~38 at 500/hour and 80/min → ETA under a minute
 
 Warnings (4):
-  [attachments-access] Will create acme/app-attachments with the same visibility as app. Collaborator/team access is not copied; grant it to match the main repo.
+  [attachments-access] Will create acme/app-attachments as private (the most restrictive of the target repos). Collaborator/team access is not copied; grant it to match the target repos.
   [unmapped-user] Linear user "Carol Poe" (carol@acme.test) has no GitHub login in userMap; their issues will be unassigned
   [unassignable-user] GitHub user "bob-gh" can't be assigned in acme/app; their issues there will be unassigned
   [status-detection] Couldn't confirm native issue status (public preview) from existing issues; it will be tried on the first status write, falling back to open/closed + state_reason + a label if GitHub ignores it

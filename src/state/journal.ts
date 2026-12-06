@@ -10,9 +10,11 @@ import { closeSync, existsSync, fsyncSync, openSync, readFileSync, truncateSync,
 export interface JournalEntry {
   op: string;
   at: string; // ISO time
-  /** Number of GitHub writes the op performed (feeds the write budget on resume). */
+  /** Number of GitHub writes the op performed. */
   writes: number;
-  result?: { number?: number; id?: number };
+  /** opHash() of the op as applied; a changed op (e.g. after --refresh) runs again. */
+  hash?: string;
+  result?: { number?: number; id?: number; repo?: string };
 }
 
 export interface Journal {

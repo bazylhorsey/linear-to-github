@@ -14,10 +14,10 @@ Requires Node 22+. Set `LINEAR_API_KEY` and `GITHUB_TOKEN` in the environment (o
 
 Like Terraform: **extract → reconcile → plan → apply**.
 
-1. **Extract** reads Linear once, including archived issues, and caches it in `.l2g/snapshot/` (JSON plus downloaded files). Later runs reuse the cache; pass `--refresh` to re-read.
+1. **Extract** reads Linear once, including archived issues (but not deleted ones still in Linear's trash), and caches it in `.l2g/snapshot/` (JSON plus downloaded files). Later runs reuse the cache if it covers the requested teams; pass `--refresh` to re-read. After a refresh, changes in Linear (a state change, say) are applied to already-migrated issues.
 2. **Reconcile** lists the target repos' issues, comments, labels and milestones, plus the org's issue fields. Every migrated issue and comment carries a hidden `<!-- linear:<uuid> -->` marker, so the repos themselves record what's already done.
 3. **Plan** is a pure function of snapshot + config + repo state. It produces an ordered list of idempotent "ensure" operations: labels and milestones first, then attachments, issues and comments, sub-issue and blocked-by links, the cross-reference rewrite pass (`ENG-123` → `#456`), and statuses last, with duplicates at the very end. The planner only gets a read-only GitHub client, so `plan` cannot write.
-4. **Apply** runs ops one at a time. Each completed op is appended (fsynced) to `.l2g/<owner>__<repo>/journal.jsonl`. If the process dies between a GitHub write and its journal line, the marker finds the object on the next run.
+4. **Apply** runs ops one at a time; only one `apply` per working directory can run at once. Each completed op is appended (fsynced) to `.l2g/<owner>__<repo>/journal.jsonl`. If the process dies between a GitHub write and its journal line, the marker finds the object on the next run. If a migrated issue is deleted on GitHub, the next run recreates it with its status, links and references. The cross-reference pass never overwrites a body someone has edited on GitHub; those are listed at the end of the run instead.
 
 ### Rate limits
 
@@ -34,7 +34,7 @@ GitHub allows roughly 80 content-creating requests a minute and 500 an hour. A s
 | `statusMode` / `--status` | `auto` | `native` uses GitHub issue statuses (Backlog, Todo, In progress, In review, Done, Not planned, Duplicate; public preview). `fallback` uses open/closed + `state_reason` + a `status: <Linear state>` label. `auto` uses native where available. GitHub silently ignores `status` where statuses are off, so support is detected from existing issues and from the first write's response. |
 | `issueFields` | enabled | Set the org's issue fields: Linear priority → **Priority**, estimate → **Effort**, started → **Start date**, due → **Target date**. Field names are configurable (`issueFields.names`), as is the priority mapping (`issueFields.priorityOptions`, e.g. `{"1": "P0"}`); otherwise urgent/high/medium/low or P0–P3 options are matched. Anything unmapped stays a label, and if GitHub drops the values (fields not enabled) apply switches to labels. Orgs only. |
 | `teamRepos` / `--team-repo ENG=web` | `{}` | Send a Linear team's issues to another repo under the same owner. Cross-repo references render as `owner/repo#N`; sub-issues and dependencies work across repos. |
-| `attachments` / `--attachments` | `repo` | `repo` commits Linear uploads to a sibling `<repo>-attachments` repo at content-addressed paths and rewrites links. `none` leaves links pointing at Linear (private, so they stop working for anyone without Linear access). |
+| `attachments` / `--attachments` | `repo` | `repo` commits Linear uploads to a sibling `<repo>-attachments` repo at content-addressed paths and rewrites links. The repo is created with the most restrictive visibility among the target repos, and nothing is uploaded to an existing one that's more visible than a target. `none` leaves links pointing at Linear (private, so they stop working for anyone without Linear access). |
 | `mentions` / `--mentions` | `plain` | `plain` renders `@alice` as "Alice Doe", so a migration doesn't ping people thousands of times. `at` renders `@github-login` for mapped users. |
 | `titlePrefix` / `--title-prefix` | `false` | Prefix titles with `[ENG-123]`. |
 | `teams` / `--team` | all | Only migrate these Linear team keys. |
@@ -71,7 +71,9 @@ All of it lives under `.l2g/<owner>__<repo>/`:
 
 - **Native uploads** (the user-attachments flow used by browser drag-and-drop) aren't implemented: the endpoint is undocumented and could change without notice. Files go to the sibling repo. Its collaborator/team access isn't copied, so grant it to match the main repo.
 - **The legacy issue-import API** (one request per issue + comments, no notifications) isn't used: it's documented only in a gist. With the normal API, large migrations take ~500 writes an hour.
-- All target repos must share one owner (GitHub requires it for sub-issues).
+- All target repos must share one owner (GitHub requires it for sub-issues). Resuming with a different `--team-repo` mapping is refused.
+- GitHub allows 100 sub-issues per parent; children past that are noted in their footers instead of linked.
+- Without native issue status, a duplicate whose original was deleted and recreated keeps pointing at the old original (re-pointing it would mean reopening and re-closing, which notifies watchers).
 - Threaded comment replies are flattened, in chronological order, marked "(thread reply)".
 - Issue field values follow GitHub's documented REST formats (single-select by option name, dates as `YYYY-MM-DD`, numbers as numbers). Apply still checks the response and falls back to labels if they don't stick, since GitHub drops values silently where fields aren't enabled.
 

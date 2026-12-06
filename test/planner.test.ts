@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { opHash } from "../src/plan/ops";
 import { etaHours, plan } from "../src/plan/planner";
 import { planSummary } from "../src/report";
 import { fixture, ORG_FIELDS, testConfig } from "./helpers";
@@ -7,12 +8,12 @@ const now = "2026-12-01T00:00:00.000Z";
 
 describe("planner", () => {
   it("matches the golden plan for an empty repo", async () => {
-    const p = plan({ snapshot: fixture(), config: testConfig(), state: null, done: new Set(), assignable: null, now });
+    const p = plan({ snapshot: fixture(), config: testConfig(), state: null, done: new Map(), assignable: null, now });
     await expect(JSON.stringify(p, null, 2) + "\n").toMatchFileSnapshot("./golden/plan.empty-repo.json");
   });
 
   it("matches the golden plan with cycles as milestones and @-mentions", async () => {
-    const p = plan({ snapshot: fixture(), config: testConfig({ milestoneSource: "cycle", mentions: "at", titlePrefix: true, attachments: "none" }), state: null, done: new Set(), assignable: new Map([["app", new Set(["alice-gh"])]]), now });
+    const p = plan({ snapshot: fixture(), config: testConfig({ milestoneSource: "cycle", mentions: "at", titlePrefix: true, attachments: "none" }), state: null, done: new Map(), assignable: new Map([["app", new Set(["alice-gh"])]]), now });
     await expect(JSON.stringify(p, null, 2) + "\n").toMatchFileSnapshot("./golden/plan.cycles.json");
   });
 
@@ -26,15 +27,16 @@ describe("planner", () => {
       duplicateMarkers: [],
       statusSupported: true,
       issueFields: ORG_FIELDS,
+      attachmentsRepoMeta: null,
     };
-    const p = plan({ snapshot: fixture(), config: testConfig({ teamRepos: { OPS: "ops" } }), state, done: new Set(), assignable: null, now });
+    const p = plan({ snapshot: fixture(), config: testConfig({ teamRepos: { OPS: "ops" } }), state, done: new Map(), assignable: null, now });
     expect(p.target.repos).toEqual(["app", "ops"]);
     expect(p.ops.filter((o) => o.kind === "ensureLabel").map((o) => o.id)).not.toContain("label:app:priority: high"); // a field now
     await expect(JSON.stringify(p, null, 2) + "\n").toMatchFileSnapshot("./golden/plan.fanout-fields.json");
   });
 
   it("is deterministic and orders ops by phase", () => {
-    const input = { snapshot: fixture(), config: testConfig(), state: null, done: new Set<string>(), assignable: null, now };
+    const input = { snapshot: fixture(), config: testConfig(), state: null, done: new Map<string, string | null>(), assignable: null, now };
     const p = plan(input);
     expect(plan(input)).toEqual(p);
     const phase = (k: string) => ["ensureLabel", "ensureMilestone", "ensureAttachmentRepo", "ensureFiles", "ensureIssue|ensureComment", "ensureSubIssue|ensureBlockedBy", "ensureIssueBody|ensureCommentBody", "ensureState"].findIndex((g) => g.split("|").includes(k));
@@ -45,8 +47,8 @@ describe("planner", () => {
   });
 
   it("skips journaled ops and reports the ETA", () => {
-    const full = plan({ snapshot: fixture(), config: testConfig(), state: null, done: new Set(), assignable: null, now });
-    const p = plan({ snapshot: fixture(), config: testConfig(), state: null, done: new Set(full.ops.slice(0, 5).map((o) => o.id)), assignable: null, now });
+    const full = plan({ snapshot: fixture(), config: testConfig(), state: null, done: new Map(), assignable: null, now });
+    const p = plan({ snapshot: fixture(), config: testConfig(), state: null, done: new Map(full.ops.slice(0, 5).map((o) => [o.id, opHash(o)])), assignable: null, now });
     expect(p.ops).toEqual(full.ops.slice(5));
     expect(p.eta.hours).toBe(0); // well under both windows
   });
@@ -62,7 +64,7 @@ describe("planner", () => {
   it("warns about unmapped and unassignable users and oversized files", () => {
     const s = fixture();
     s.files[0]!.size = 200 * 1024 * 1024;
-    const p = plan({ snapshot: s, config: testConfig(), state: null, done: new Set(), assignable: new Map([["app", new Set(["alice-gh"])]]), now });
+    const p = plan({ snapshot: s, config: testConfig(), state: null, done: new Map(), assignable: new Map([["app", new Set(["alice-gh"])]]), now });
     const codes = p.warnings.map((w) => w.code);
     expect(codes).toContain("unmapped-user"); // carol
     expect(codes).toContain("unassignable-user"); // bob-gh
@@ -74,7 +76,7 @@ describe("planner", () => {
 
 describe("dry-run summary", () => {
   it("shows counts, warnings and the ETA", async () => {
-    const p = plan({ snapshot: fixture(), config: testConfig(), state: null, done: new Set(), assignable: new Map([["app", new Set(["alice-gh"])]]), now });
+    const p = plan({ snapshot: fixture(), config: testConfig(), state: null, done: new Map(), assignable: new Map([["app", new Set(["alice-gh"])]]), now });
     await expect(planSummary(p) + "\n").toMatchFileSnapshot("./golden/summary.txt");
   });
 });

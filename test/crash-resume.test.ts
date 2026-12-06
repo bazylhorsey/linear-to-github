@@ -17,6 +17,16 @@ const scenarios: Scenario[] = [
   { name: "single repo, native status", repos: ["app"], config: testConfig() },
   { name: "statuses unavailable (GitHub ignores status)", repos: ["app"], config: testConfig(), setup: (gh) => (gh.supportsStatus = false) },
   { name: "org issue fields", repos: ["app"], config: testConfig(), setup: (gh) => (gh.issueFields = ORG_FIELDS) },
+  {
+    // GitHub accepts the values but drops them: labels must be added after create, and a crash in between must heal.
+    name: "org issue fields silently dropped",
+    repos: ["app"],
+    config: testConfig(),
+    setup: (gh) => {
+      gh.issueFields = ORG_FIELDS;
+      gh.fieldsEnabled = false;
+    },
+  },
   { name: "fan-out: OPS team to its own repo", repos: ["app", "ops"], config: testConfig({ teamRepos: { OPS: "ops" } }) },
   // More files than fit in one commit, so a crash can land between attachment batches.
   { name: "many attachments (3 commits)", repos: ["app"], config: testConfig(), snapshot: manyFilesFixture(60) },

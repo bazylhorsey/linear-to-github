@@ -21,8 +21,10 @@ export class WriteBudget {
   constructor(
     private readonly limits: { perMinute: number; perHour: number },
     private readonly clock: Clock = realClock,
-    /** Timestamps of writes from earlier runs (from the journal), so a resume doesn't burst. */
+    /** Timestamps of writes from earlier runs, so a resume doesn't burst. */
     history: number[] = [],
+    /** Called with each write's timestamp (the CLI persists them). */
+    private readonly onTake: (t: number) => void = () => {},
   ) {
     const cutoff = clock.now() - 3_600_000;
     this.stamps = history.filter((t) => t > cutoff).sort((a, b) => a - b);
@@ -45,6 +47,8 @@ export class WriteBudget {
 
   async take(): Promise<void> {
     for (let w = this.waitTime(); w > 0; w = this.waitTime()) await this.clock.sleep(w);
-    this.stamps.push(this.clock.now());
+    const t = this.clock.now();
+    this.stamps.push(t);
+    this.onTake(t);
   }
 }

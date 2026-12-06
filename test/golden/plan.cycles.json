@@ -100,8 +100,7 @@
         "alice-gh"
       ],
       "milestone": "ENG Cycle 7",
-      "fields": [],
-      "fieldFallbackLabels": []
+      "fields": []
     },
     {
       "kind": "ensureComment",
@@ -130,8 +129,7 @@
       ],
       "assignees": [],
       "milestone": null,
-      "fields": [],
-      "fieldFallbackLabels": []
+      "fields": []
     },
     {
       "kind": "ensureIssue",
@@ -147,8 +145,7 @@
       ],
       "assignees": [],
       "milestone": null,
-      "fields": [],
-      "fieldFallbackLabels": []
+      "fields": []
     },
     {
       "kind": "ensureComment",
@@ -168,8 +165,7 @@
       "labels": [],
       "assignees": [],
       "milestone": null,
-      "fields": [],
-      "fieldFallbackLabels": []
+      "fields": []
     },
     {
       "kind": "ensureIssue",
@@ -185,8 +181,7 @@
       ],
       "assignees": [],
       "milestone": null,
-      "fields": [],
-      "fieldFallbackLabels": []
+      "fields": []
     },
     {
       "kind": "ensureIssue",
@@ -201,8 +196,7 @@
       ],
       "assignees": [],
       "milestone": null,
-      "fields": [],
-      "fieldFallbackLabels": []
+      "fields": []
     },
     {
       "kind": "ensureSubIssue",

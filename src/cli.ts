@@ -1,9 +1,9 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
-import { apply, effectiveDone } from "./apply";
-import { defaultConfig, repoForTeam, targetRepos, type Config } from "./config";
+import { apply, effectiveDone, repoMappingConflicts } from "./apply";
+import { mergeConfig, repoForTeam, targetRepos, type Config } from "./config";
 import { createGitHub } from "./github/client";
 import { OctokitReader } from "./github/reader";
 import { reconcile } from "./github/reconcile";
@@ -11,12 +11,13 @@ import type { GitHubReader, MigrationState } from "./github/types";
 import { OctokitWriter } from "./github/writer";
 import { WriteBudget } from "./github/write-budget";
 import { LinearClient } from "./linear/client";
-import { extract, filePath, loadSnapshot } from "./linear/extract";
+import { extract, filePath, loadSnapshot, snapshotCovers } from "./linear/extract";
 import { plan as makePlan } from "./plan/planner";
 import type { Plan } from "./plan/ops";
 import { mappingCsv, planSummary } from "./report";
 import type { Snapshot } from "./snapshot";
 import { openJournal } from "./state/journal";
+import { acquireLock } from "./state/lock";
 
 declare const VERSION: string;
 
@@ -91,10 +92,12 @@ async function main(argv: string[]) {
 
   const getSnapshot = async (teams: string[]): Promise<Snapshot> => {
     const cached = !values.refresh && loadSnapshot(snapshotDir);
-    if (cached) {
+    if (cached && snapshotCovers(cached, teams)) {
       log(`Using cached Linear snapshot from ${cached.extractedAt} (--refresh to re-read)`);
       return cached;
     }
+    // The cache is shared by every run in this directory and holds whichever teams it was extracted for.
+    if (cached) log(`Cached Linear snapshot doesn't cover ${teams.length ? `team(s) ${teams.join(", ")}` : "all teams"}; re-extracting`);
     return extract({ client: new LinearClient({ apiKey: env("LINEAR_API_KEY"), log }), dir: snapshotDir, teams, log });
   };
 
@@ -107,6 +110,11 @@ async function main(argv: string[]) {
   const config = loadConfig(values);
   const workDir = join(dir, `${config.owner}__${config.repo}`);
   mkdirSync(workDir, { recursive: true });
+  // Two applies at once would both see an issue as missing and both create it.
+  if (command === "apply") {
+    const holder = acquireLock(join(workDir, "apply.lock"));
+    if (holder) fail(`another apply is already running for this target (pid ${holder}). If it isn't, delete ${join(workDir, "apply.lock")}`);
+  }
   const gh = createGitHub({ token: env("GITHUB_TOKEN"), log });
   const reader: GitHubReader = new OctokitReader(gh, config.owner);
   const snapshot = await getSnapshot(config.teams);
@@ -126,6 +134,10 @@ async function main(argv: string[]) {
 
   const journal = openJournal(join(workDir, "journal.jsonl"));
   try {
+    const conflicts = repoMappingConflicts(journal, snapshot, config);
+    if (conflicts.length) {
+      fail(`the team → repo mapping changed since the last run:\n  ${conflicts.slice(0, 5).join("\n  ")}${conflicts.length > 5 ? `\n  …and ${conflicts.length - 5} more` : ""}\nUse the same --team-repo mapping (or teamRepos in the config) to resume.`);
+    }
     const assignable = await checkAssignees(reader, config, snapshot);
     const p = makePlan({ snapshot, config, state, done: effectiveDone(journal, state), assignable, now: new Date().toISOString() });
     writeFileSync(join(workDir, "plan.json"), JSON.stringify(p, null, 2));
@@ -145,8 +157,15 @@ async function main(argv: string[]) {
 }
 
 async function runApply(p: Plan, config: Config, state: MigrationState, reader: GitHubReader, journal: ReturnType<typeof openJournal>, workDir: string, snapshot: Snapshot, gh: ReturnType<typeof createGitHub>, log: (l: string) => void) {
-  const history = journal.entries().flatMap((e) => Array<number>(e.writes).fill(Date.parse(e.at)));
-  const budget = new WriteBudget(config.writeBudget, undefined, history);
+  // Every write is logged (including ones made by ops that then failed), so a
+  // resumed run starts with an accurate view of the last hour.
+  const writesLog = join(workDir, "writes.log");
+  const hourAgo = Date.now() - 3_600_000;
+  const history = existsSync(writesLog)
+    ? readFileSync(writesLog, "utf8").split("\n").filter(Boolean).map(Number).filter((t) => t > hourAgo)
+    : journal.entries().flatMap((e) => Array<number>(e.writes).fill(Date.parse(e.at)));
+  writeFileSync(writesLog, history.map((t) => `${t}\n`).join(""));
+  const budget = new WriteBudget(config.writeBudget, undefined, history, (t) => appendFileSync(writesLog, `${t}\n`));
   const writer = new OctokitWriter(gh, config.owner, budget);
   process.once("SIGINT", () => {
     // Safe at any point: a write GitHub accepted but the journal missed is found again by its marker.
@@ -158,6 +177,7 @@ async function runApply(p: Plan, config: Config, state: MigrationState, reader: 
   log(`\nDone: ${result.completed} ops completed, ${result.skipped} already done, ${result.failures.length} failed.`);
   if (result.nativeStatus === false) log("Native issue status was not available; used open/closed + state_reason + status labels.");
   if (result.issueFields === false) log("Org issue fields were not saved by GitHub; used priority/estimate labels instead.");
+  if (result.edited.length) log(`${result.edited.length} migrated issue/comment bodies were edited on GitHub since migration, so their cross-references were left as they are (listed above).`);
   writeReport(workDir, snapshot, state);
   if (result.failures.length) {
     log(`Failures (also in ${join(workDir, "failures.json")}):`);
@@ -205,16 +225,12 @@ function loadConfig(values: Record<string, unknown>): Config {
   const target = (values.repo as string | undefined) ?? (fromFile.owner && fromFile.repo ? `${fromFile.owner}/${fromFile.repo}` : fromFile.repo);
   const m = target && /^([\w.-]+)\/([\w.-]+)$/.exec(target);
   if (!m) fail("--repo owner/name is required (or set owner and repo in the config file)");
-  const defaults = defaultConfig(m[1]!, m[2]!);
-  const config: Config = {
-    ...defaults,
-    ...fromFile,
-    owner: m[1]!,
-    repo: m[2]!,
-    teamRepos: { ...(fromFile.teamRepos ?? {}) },
-    issueFields: { ...defaults.issueFields, ...fromFile.issueFields, names: { ...defaults.issueFields.names, ...fromFile.issueFields?.names } },
-  };
-  if (!fromFile.attachmentsRepo) config.attachmentsRepo = `${config.repo}-attachments`;
+  let config: Config;
+  try {
+    config = mergeConfig(m[1]!, m[2]!, fromFile);
+  } catch (err) {
+    fail((err as Error).message);
+  }
   const pick = <K extends keyof Config>(key: K, flag: string, allowed: readonly string[]) => {
     const v = values[flag] as string | undefined;
     if (v === undefined) return;

@@ -40,7 +40,11 @@ const server = setupServer(
         issueNode(1, { description: "![s](https://uploads.linear.app/o/f/shot.png)", comments: page([{ id: "c1", body: "first", createdAt: "2026-01-01T01:00:00.000Z", user: { id: "u1" }, botActor: null, parent: null }], "cur-c") }),
       ], "cur-1") } });
     }
-    return HttpResponse.json({ data: { issues: page([issueNode(2, { archivedAt: "2026-02-01T00:00:00.000Z", state: { name: "Done", type: "completed" } })]) } });
+    return HttpResponse.json({ data: { issues: page([
+      issueNode(2, { archivedAt: "2026-02-01T00:00:00.000Z", state: { name: "Done", type: "completed" } }),
+      // Deleted in Linear (in the trash): includeArchived returns it, extract must not.
+      issueNode(3, { archivedAt: "2026-03-01T00:00:00.000Z", trashed: true }),
+    ]) } });
   }),
   linear.query("IssueComments", ({ variables }) => {
     expect(variables).toMatchObject({ id: "uuid-1", after: "cur-c" });
@@ -65,7 +69,8 @@ describe("Linear extract", () => {
     expect(seen[0]!.auth).toBe("lin_api_test");
     expect(seen.filter((s) => !s.auth).every((s) => s.includeArchived)).toBe(true);
     expect(slept.length).toBe(1); // waited out the RATELIMITED response
-    expect(snap.issues.map((i) => i.identifier)).toEqual(["ENG-1", "ENG-2"]);
+    expect(snap.issues.map((i) => i.identifier)).toEqual(["ENG-1", "ENG-2"]); // ENG-3 is trashed
+    expect(snap.teams).toBeNull(); // extracted for every team
     expect(snap.issues[1]!.archivedAt).not.toBeNull();
     expect(snap.issues[0]!.comments.map((c) => [c.id, c.externalAuthor, c.parentId])).toEqual([["c1", null, null], ["c2", "GitHub", "c1"]]);
     expect(snap.projects[0]!.state).toBe("completed");

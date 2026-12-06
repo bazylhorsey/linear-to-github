@@ -1,9 +1,23 @@
-import type { Config } from "./config";
-import { errorStatus, type GhError, type GhIssue, type GitHubReader, type GitHubWriter, type MigrationState, type NewIssue, type RepoInfo } from "./github/types";
+import { repoForTeam, type Config } from "./config";
 import { renderIn } from "./github/refs";
-import { parseMarker, sameBody } from "./plan/markdown";
-import type { Op, Plan } from "./plan/ops";
+import {
+  errorStatus,
+  hasLabel,
+  mostRestrictive,
+  type GhError,
+  type GhIssue,
+  type GitHubReader,
+  type GitHubWriter,
+  type IssuePatch,
+  type MigrationState,
+  type NewIssue,
+  type RepoInfo,
+} from "./github/types";
+import { missingFallbackLabels } from "./plan/fields";
+import { matchesTemplate, parseMarker, sameBody, tokenTargets } from "./plan/markdown";
+import { isDone, opHash, type DoneIndex, type Op, type Plan, type TargetState } from "./plan/ops";
 import { stateSatisfied, statusLabel } from "./plan/status";
+import type { Snapshot } from "./snapshot";
 import type { Journal, JournalEntry } from "./state/journal";
 
 /**
@@ -32,13 +46,15 @@ export interface ApplyResult {
   completed: number;
   skipped: number;
   failures: { op: string; error: string }[];
+  /** Bodies whose references were left alone because someone edited them on GitHub. */
+  edited: string[];
   /** Whether native issue status was used (null = no status was written). */
   nativeStatus: boolean | null;
   /** Whether org issue fields stuck (null = none were sent). */
   issueFields: boolean | null;
 }
 
-type OpResult = Omit<JournalEntry, "op" | "at">;
+type OpResult = Omit<JournalEntry, "op" | "at" | "hash">;
 
 class OpError extends Error {}
 
@@ -51,6 +67,7 @@ export async function apply(o: ApplyOptions): Promise<ApplyResult> {
     completed: 0,
     skipped: 0,
     failures: [],
+    edited: [],
     nativeStatus: config.statusMode === "native" ? true : config.statusMode === "fallback" ? false : state.statusSupported,
     issueFields: null,
   };
@@ -68,6 +85,14 @@ export async function apply(o: ApplyOptions): Promise<ApplyResult> {
     return i;
   };
   const render = (template: string, here: string) => renderIn(state, template, here);
+  /**
+   * A cross-reference rewrite is only final once every issue it references
+   * exists; journaling it earlier would leave "ENG-3" in place for good.
+   */
+  const requireRefs = (template: string) => {
+    const missing = tokenTargets(template).filter((u) => !state.issues.has(u));
+    if (missing.length) throw new OpError(`${missing.length} referenced issue(s) haven't been migrated yet (an earlier op failed?); will retry next run`);
+  };
 
   /** Run a create; if the outcome is ambiguous (5xx / network), look for our marker before retrying. */
   async function createVerified<T>(create: () => Promise<T>, find: () => Promise<T | undefined>): Promise<T> {
@@ -100,8 +125,11 @@ export async function apply(o: ApplyOptions): Promise<ApplyResult> {
       case "ensureMilestone": {
         const repo = repoInfo(op.repo);
         if (repo.milestones.has(op.title)) return { writes: 0 };
+        // GitHub keeps a milestone's due date in US Pacific time, so midnight UTC
+        // would land on the previous day. Noon UTC is the same date everywhere it matters.
+        const due_on = op.dueOn ? `${op.dueOn.slice(0, 10)}T12:00:00Z` : undefined;
         try {
-          const m = await writer.createMilestone(op.repo, { title: op.title, description: op.description, due_on: op.dueOn ? new Date(op.dueOn).toISOString() : undefined, state: op.closed ? "closed" : "open" });
+          const m = await writer.createMilestone(op.repo, { title: op.title, description: op.description, due_on, state: op.closed ? "closed" : "open" });
           repo.milestones.set(op.title, m.number);
           return { writes: 1, result: { number: m.number } };
         } catch (err) {
@@ -118,8 +146,16 @@ export async function apply(o: ApplyOptions): Promise<ApplyResult> {
         let paths = await reader.listRepoPaths(op.name);
         let writes = 0;
         if (!paths) {
-          const main = repoInfo(config.repo).meta;
-          await writer.createRepo(op.name, { private: main.private, visibility: main.visibility, org: main.ownerType === "Organization" });
+          const metas = [...state.repos.values()].map((r) => r.meta);
+          const org = metas[0]?.ownerType === "Organization";
+          if (!org) {
+            // POST /user/repos creates under the token's user, whoever the target owner is.
+            const login = await reader.authenticatedLogin();
+            if (login.toLowerCase() !== state.owner.toLowerCase()) {
+              throw new OpError(`can't create ${state.owner}/${op.name}: the token belongs to ${login}. Create the repo yourself, or run with --attachments none`);
+            }
+          }
+          await writer.createRepo(op.name, { ...mostRestrictive(metas), org });
           writes = 1;
           paths = (await reader.listRepoPaths(op.name)) ?? new Set();
         }
@@ -146,14 +182,14 @@ export async function apply(o: ApplyOptions): Promise<ApplyResult> {
 
       case "ensureComment": {
         const existing = state.comments.get(op.linearId);
-        if (existing) return { writes: 0, result: { id: existing.id } };
+        if (existing) return { writes: 0, result: { id: existing.id, repo: existing.repo } };
         const issue = issueOf(op.issue, "parent issue");
         const c = await createVerified(
           () => writer.createComment(issue.repo, issue.number, render(op.body, issue.repo)),
           async () => (await reader.listIssueComments(issue.repo, issue.number)).find((c) => parseMarker(c.body) === op.linearId),
         );
         state.comments.set(op.linearId, c);
-        return { writes: 1, result: { id: c.id } };
+        return { writes: 1, result: { id: c.id, repo: c.repo } };
       }
 
       case "ensureSubIssue": {
@@ -184,8 +220,19 @@ export async function apply(o: ApplyOptions): Promise<ApplyResult> {
 
       case "ensureIssueBody": {
         const issue = issueOf(op.issue, "issue");
+        requireRefs(op.body);
         const body = render(op.body, issue.repo);
         if (sameBody(issue.body, body)) return { writes: 0 };
+        // Our copy may be hours old: re-read, and leave the body alone if someone edited it.
+        const fresh = await reader.getIssue(issue.repo, issue.number);
+        if (!fresh) throw new OpError(`issue #${issue.number} no longer exists`);
+        state.issues.set(op.issue, fresh);
+        if (sameBody(fresh.body, body)) return { writes: 0 };
+        if (!matchesTemplate(op.body, fresh.body)) {
+          result.edited.push(fresh.htmlUrl);
+          log(`  ${fresh.htmlUrl} was edited on GitHub since migration; leaving its references as they are`);
+          return { writes: 0 };
+        }
         state.issues.set(op.issue, await writer.updateIssue(issue.repo, issue.number, { body }));
         return { writes: 1 };
       }
@@ -193,8 +240,18 @@ export async function apply(o: ApplyOptions): Promise<ApplyResult> {
       case "ensureCommentBody": {
         const c = state.comments.get(op.comment);
         if (!c) throw new OpError("comment has not been migrated");
+        requireRefs(op.body);
         const body = render(op.body, c.repo);
         if (sameBody(c.body, body)) return { writes: 0 };
+        const fresh = await reader.getComment(c.repo, c.id);
+        if (!fresh) throw new OpError(`comment ${c.id} no longer exists`);
+        c.body = fresh.body;
+        if (sameBody(fresh.body, body)) return { writes: 0 };
+        if (!matchesTemplate(op.body, fresh.body)) {
+          result.edited.push(`comment ${c.id} on ${c.repo}#${c.issueNumber}`);
+          log(`  comment ${c.id} on ${c.repo}#${c.issueNumber} was edited on GitHub since migration; leaving its references as they are`);
+          return { writes: 0 };
+        }
         await writer.updateComment(c.repo, c.id, body);
         c.body = body;
         return { writes: 1 };
@@ -207,18 +264,24 @@ export async function apply(o: ApplyOptions): Promise<ApplyResult> {
 
   async function ensureIssue(op: Op & { kind: "ensureIssue" }): Promise<OpResult> {
     const existing = state.issues.get(op.linearId);
-    if (existing) return { writes: 0, result: { number: existing.number, id: existing.id } };
+    if (existing) {
+      // A run may have stopped between creating the issue and adding the
+      // labels for field values GitHub dropped; finish that now.
+      const missing = missingFallbackLabels(existing, op.fields);
+      if (missing.length === 0) return { writes: 0, result: { number: existing.number, id: existing.id, repo: existing.repo } };
+      state.issues.set(op.linearId, { ...existing, labels: await writer.addLabels(existing.repo, existing.number, missing) });
+      return { writes: 1, result: { number: existing.number, id: existing.id, repo: existing.repo } };
+    }
+
     const repo = repoInfo(op.repo);
     let milestone: number | undefined;
     if (op.milestone) {
       milestone = repo.milestones.get(op.milestone);
       if (milestone === undefined) throw new OpError(`milestone "${op.milestone}" does not exist in ${op.repo}`);
     }
-    const sendFields = op.fields.length > 0 && result.issueFields !== false;
+    const allFallback = op.fields.flatMap((f) => (f.fallbackLabel ? [f.fallbackLabel] : []));
     const base: NewIssue = { title: op.title, body: render(op.body, op.repo), labels: op.labels, assignees: op.assignees, milestone };
-    const withFields: NewIssue = sendFields
-      ? { ...base, issue_field_values: op.fields.map((f) => ({ field_id: f.fieldId, value: f.value })) }
-      : { ...base, labels: [...op.labels, ...op.fieldFallbackLabels] };
+    const asLabels: NewIssue = { ...base, labels: [...op.labels, ...allFallback] };
     const create = (i: NewIssue) =>
       createVerified(
         () => writer.createIssue(op.repo, i),
@@ -227,30 +290,34 @@ export async function apply(o: ApplyOptions): Promise<ApplyResult> {
 
     let issue: GhIssue;
     let writes = 1;
+    // Once GitHub has silently dropped field values in this run, don't keep sending them.
+    let sentFields = op.fields.length > 0 && result.issueFields !== false;
     try {
-      issue = await create(withFields);
+      issue = await create(sentFields ? { ...base, issue_field_values: op.fields.map((f) => ({ field_id: f.fieldId, value: f.value })) } : asLabels);
     } catch (err) {
-      // A rejected field value (e.g. an option that was renamed) shouldn't lose the issue.
-      if (!sendFields || errorStatus(err) !== 422) throw err;
-      log(`  ${op.identifier}: GitHub rejected the issue field values (${(err as Error).message}); using labels instead`);
-      issue = await create({ ...base, labels: [...op.labels, ...op.fieldFallbackLabels] });
+      // A rejected value (e.g. a renamed option) is about this issue only: use labels for it, keep fields on for the rest.
+      if (!sentFields || errorStatus(err) !== 422) throw err;
+      log(`  ${op.identifier}: GitHub rejected its issue field values (${(err as Error).message}); using labels for this issue`);
+      issue = await create(asLabels);
       writes++;
+      sentFields = false;
     }
 
-    if (sendFields) {
-      // GitHub silently drops field values where fields aren't enabled; check the response.
-      const stuck = issue.fieldIds !== undefined && op.fields.every((f) => issue.fieldIds!.includes(f.fieldId));
-      if (!stuck && result.issueFields !== true) {
+    if (sentFields) {
+      // GitHub silently drops field values where fields aren't enabled; check what came back.
+      const missing = missingFallbackLabels({ ...issue, fieldIds: issue.fieldIds ?? [] }, op.fields);
+      const dropped = op.fields.some((f) => !(issue.fieldIds ?? []).includes(f.fieldId));
+      if (dropped && result.issueFields !== true) {
         if (result.issueFields === null) log("Issue fields were not saved by GitHub; using labels for priority/estimate instead.");
         result.issueFields = false;
-        if (op.fieldFallbackLabels.length) {
-          issue = await writer.updateIssue(op.repo, issue.number, { labels: [...issue.labels, ...op.fieldFallbackLabels] });
-          writes++;
-        }
-      } else if (stuck) result.issueFields = true;
+      } else if (!dropped) result.issueFields = true;
+      if (missing.length) {
+        issue = { ...issue, labels: await writer.addLabels(op.repo, issue.number, missing) };
+        writes++;
+      }
     }
     state.issues.set(op.linearId, issue);
-    return { writes, result: { number: issue.number, id: issue.id } };
+    return { writes, result: { number: issue.number, id: issue.id, repo: issue.repo } };
   }
 
   async function ensureState(op: Op & { kind: "ensureState" }): Promise<OpResult> {
@@ -263,16 +330,17 @@ export async function apply(o: ApplyOptions): Promise<ApplyResult> {
     // state changes, and reopening + re-closing would notify watchers.)
     const retarget = !!dup && preexisting.has(op.issue) && !preexisting.has(t.duplicateOf!);
     if (!(retarget && result.nativeStatus !== false) && stateSatisfied(issue, t, result.nativeStatus === true)) return { writes: 0 };
-    const closing =
+    const closing = (current: GhIssue): IssuePatch =>
       t.state === "closed"
-        ? { state: "closed" as const, state_reason: t.stateReason, ...(dup ? { duplicate_issue_id: dup.id } : {}) }
-        : issue.state === "closed"
-          ? { state: "open" as const }
+        ? { state: "closed", state_reason: t.stateReason, ...(dup ? { duplicate_issue_id: dup.id } : {}) }
+        : current.state === "closed"
+          ? { state: "open" }
           : {};
     let writes = 0;
 
     if (result.nativeStatus !== false) {
-      issue = await writer.updateIssue(issue.repo, issue.number, { status: t.status, ...closing });
+      // Setting a status also sets state/state_reason, so this one write covers reason changes too.
+      issue = await writer.updateIssue(issue.repo, issue.number, { status: t.status, ...closing(issue) });
       state.issues.set(op.issue, issue);
       writes++;
       // GitHub ignores `status` (no error) where statuses aren't available, so check what came back.
@@ -288,23 +356,41 @@ export async function apply(o: ApplyOptions): Promise<ApplyResult> {
       result.nativeStatus = false;
     }
 
-    if (stateSatisfied(issue, t, false)) return { writes };
+    return { writes: writes + (await fallbackState(op.issue, issue, t, closing)) };
+  }
+
+  /** open/closed + state_reason + a "status: …" label. Returns the number of writes. */
+  async function fallbackState(uuid: string, issue: GhIssue, t: TargetState, closing: (i: GhIssue) => IssuePatch): Promise<number> {
+    if (stateSatisfied(issue, t, false)) return 0;
+    let writes = 0;
+    if (t.state === "closed" && issue.state === "closed" && issue.stateReason !== t.stateReason) {
+      // GitHub ignores state_reason unless the state changes: reopen, then close with the right reason.
+      issue = await writer.updateIssue(issue.repo, issue.number, { state: "open" });
+      writes++;
+    }
+    if (issue.state !== t.state) {
+      issue = await writer.updateIssue(issue.repo, issue.number, closing(issue));
+      writes++;
+    }
     const label = statusLabel(t);
-    const needsLabel = t.state === "open" && !issue.labels.some((l) => l.toLowerCase() === label.toLowerCase());
-    const patch = { ...(issue.state !== t.state || (t.state === "closed" && issue.stateReason !== t.stateReason) ? closing : {}), ...(needsLabel ? { labels: [...issue.labels, label] } : {}) };
-    state.issues.set(op.issue, await writer.updateIssue(issue.repo, issue.number, patch));
-    return { writes: writes + 1 };
+    if (t.state === "open" && !hasLabel(issue, label)) {
+      // Add, don't replace: labels people added on GitHub since we cached the issue must survive.
+      issue = { ...issue, labels: await writer.addLabels(issue.repo, issue.number, [label]) };
+      writes++;
+    }
+    state.issues.set(uuid, issue);
+    return writes;
   }
 
   const total = plan.ops.length;
   for (const [i, op] of plan.ops.entries()) {
-    if (done.has(op.id)) {
+    if (isDone(done, op)) {
       result.skipped++;
       continue;
     }
     try {
       const r = await run(op);
-      journal.append({ op: op.id, at: now(), ...r });
+      journal.append({ op: op.id, at: now(), hash: opHash(op), ...r });
       result.completed++;
       if (r.writes > 0) log(`[${i + 1}/${total}] ${describe(op)}`);
     } catch (err) {
@@ -334,7 +420,8 @@ function describe(op: Op): string {
 
 /**
  * The journal is a fast path, not the source of truth: an entry only counts
- * as done if what it created still exists in the reconciled repos.
+ * as done if what it created still exists in the reconciled repos (and, via
+ * its hash, only while the planned op is unchanged).
  *
  * If a migrated issue or comment has been deleted since, it will be created
  * again with a new number, so every link, cross-reference rewrite and status
@@ -342,7 +429,7 @@ function describe(op: Op): string {
  * re-verified (each is an idempotent "ensure"; ones already satisfied cost no
  * writes). The same goes for attachment batches if the attachments repo is gone.
  */
-export function effectiveDone(journal: Journal, state: MigrationState): Set<string> {
+export function effectiveDone(journal: Journal, state: MigrationState): DoneIndex {
   const kindOf = (id: string) => id.slice(0, id.indexOf(":"));
   const splitRepo = (rest: string): [string, string] => {
     const i = rest.indexOf(":");
@@ -370,18 +457,37 @@ export function effectiveDone(journal: Journal, state: MigrationState): Set<stri
     }
   };
 
-  const ids = journal.entries().map((e) => e.op);
-  const gone = ids.filter((id) => !stillExists(id));
+  const entries = journal.entries();
+  const gone = entries.filter((e) => !stillExists(e.op)).map((e) => e.op);
   const objectsGone = gone.some((id) => kindOf(id) === "issue" || kindOf(id) === "comment");
   const attachmentsGone = gone.includes("attachments:repo");
   const dependsOnObjects = new Set(["subissue", "blockedby", "body", "commentbody", "state"]);
 
-  const done = new Set<string>();
-  for (const id of ids) {
-    if (!stillExists(id)) continue;
-    if (objectsGone && dependsOnObjects.has(kindOf(id))) continue;
-    if (attachmentsGone && kindOf(id) === "files") continue;
-    done.add(id);
+  const done = new Map<string, string | null>();
+  for (const e of entries) {
+    if (!stillExists(e.op)) continue;
+    if (objectsGone && dependsOnObjects.has(kindOf(e.op))) continue;
+    if (attachmentsGone && kindOf(e.op) === "files") continue;
+    done.set(e.op, e.hash ?? null); // later entries for the same op win
   }
   return done;
+}
+
+/**
+ * Issues the journal recorded in a different repo than the current mapping
+ * would put them. Reconcile only reads the current target repos, so resuming
+ * with a changed --team-repo mapping would otherwise re-create them.
+ */
+export function repoMappingConflicts(journal: Journal, snapshot: Snapshot, config: Config): string[] {
+  const issues = new Map(snapshot.issues.map((i) => [i.id, i]));
+  const teams = new Set(config.teams);
+  const conflicts = new Map<string, string>(); // "journaled→now" → example
+  for (const e of journal.entries()) {
+    if (!e.op.startsWith("issue:") || !e.result?.repo) continue;
+    const issue = issues.get(e.op.slice("issue:".length));
+    if (!issue || (teams.size > 0 && !teams.has(issue.teamKey))) continue;
+    const now = repoForTeam(config, issue.teamKey);
+    if (now !== e.result.repo) conflicts.set(`${e.result.repo}→${now}`, `${issue.identifier} was migrated to ${config.owner}/${e.result.repo} but would now go to ${config.owner}/${now}`);
+  }
+  return [...conflicts.values()];
 }

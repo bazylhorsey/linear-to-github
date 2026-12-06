@@ -37,6 +37,16 @@ export interface GhRepo {
   defaultBranch: string;
 }
 
+/**
+ * Which files exist in the attachments repo. Normally every path is known; for
+ * repos too big to list recursively only the top-level <sha256>/ directories
+ * are, and a path counts as present when its directory is.
+ */
+export interface PathIndex {
+  has(path: string): boolean;
+  add(path: string): void;
+}
+
 export interface IssueField {
   id: number;
   name: string;
@@ -58,8 +68,14 @@ export interface GitHubReader {
   listIssueComments(repo: string, issueNumber: number): Promise<GhComment[]>;
   listSubIssueIds(repo: string, parentNumber: number): Promise<number[]>;
   listBlockedByIds(repo: string, issueNumber: number): Promise<number[]>;
+  /** One issue as it is now (null if deleted). */
+  getIssue(repo: string, number: number): Promise<GhIssue | null>;
+  /** One comment as it is now (null if deleted). */
+  getComment(repo: string, id: number): Promise<GhComment | null>;
   /** File paths in a repo's default branch, or null if the repo doesn't exist. */
-  listRepoPaths(repo: string): Promise<Set<string> | null>;
+  listRepoPaths(repo: string): Promise<PathIndex | null>;
+  /** Login of the token's user. */
+  authenticatedLogin(): Promise<string>;
   isAssignable(repo: string, login: string): Promise<boolean>;
   /** The org's issue fields; null for user-owned repos or when fields aren't available. */
   listIssueFields(): Promise<IssueField[] | null>;
@@ -93,6 +109,8 @@ export interface GitHubWriter {
   createMilestone(repo: string, m: { title: string; description: string; due_on?: string; state: "open" | "closed" }): Promise<{ number: number }>;
   createIssue(repo: string, i: NewIssue): Promise<GhIssue>;
   updateIssue(repo: string, number: number, patch: IssuePatch): Promise<GhIssue>;
+  /** Add labels without touching others (POST …/labels). Returns the issue's full label list. */
+  addLabels(repo: string, number: number, labels: string[]): Promise<string[]>;
   createComment(repo: string, issueNumber: number, body: string): Promise<GhComment>;
   updateComment(repo: string, id: number, body: string): Promise<void>;
   addSubIssue(repo: string, parentNumber: number, childId: number): Promise<void>;
@@ -129,7 +147,9 @@ export interface MigrationState {
   issues: Map<string, GhIssue>; // linear uuid → issue (in whichever target repo)
   comments: Map<string, GhComment>; // linear uuid → comment
   /** Paths in the attachments repo, or null if it doesn't exist yet. */
-  attachmentPaths: Set<string> | null;
+  attachmentPaths: PathIndex | null;
+  /** The attachments repo, if it exists. */
+  attachmentsRepoMeta: GhRepo | null;
   /** Linear uuids stamped on more than one GitHub issue (pre-existing duplicates). */
   duplicateMarkers: string[];
   /**
@@ -141,4 +161,21 @@ export interface MigrationState {
   statusSupported: boolean | null;
   /** The org's issue fields, or null if unavailable. */
   issueFields: IssueField[] | null;
+}
+
+const VISIBILITY_RANK: Record<string, number> = { private: 0, internal: 1, public: 2 };
+
+/** The most restrictive visibility among repos: files from any of them must not end up somewhere more visible. */
+export function mostRestrictive(repos: GhRepo[]): { private: boolean; visibility: string } {
+  const visibility = repos.map((r) => r.visibility).sort((a, b) => (VISIBILITY_RANK[a] ?? 0) - (VISIBILITY_RANK[b] ?? 0))[0] ?? "private";
+  return { private: visibility !== "public", visibility };
+}
+
+/** True if a repo with `visibility` would expose files to people who can't see a repo with `than`. */
+export function moreVisible(visibility: string, than: string): boolean {
+  return (VISIBILITY_RANK[visibility] ?? 2) > (VISIBILITY_RANK[than] ?? 0);
+}
+
+export function hasLabel(issue: { labels: string[] }, label: string): boolean {
+  return issue.labels.some((l) => l.toLowerCase() === label.toLowerCase());
 }

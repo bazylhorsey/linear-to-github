@@ -121,8 +121,7 @@
         "alice-gh"
       ],
       "milestone": "Launch",
-      "fields": [],
-      "fieldFallbackLabels": []
+      "fields": []
     },
     {
       "kind": "ensureComment",
@@ -151,8 +150,7 @@
       ],
       "assignees": [],
       "milestone": null,
-      "fields": [],
-      "fieldFallbackLabels": []
+      "fields": []
     },
     {
       "kind": "ensureIssue",
@@ -169,8 +167,7 @@
         "bob-gh"
       ],
       "milestone": "Launch",
-      "fields": [],
-      "fieldFallbackLabels": []
+      "fields": []
     },
     {
       "kind": "ensureComment",
@@ -190,8 +187,7 @@
       "labels": [],
       "assignees": [],
       "milestone": null,
-      "fields": [],
-      "fieldFallbackLabels": []
+      "fields": []
     },
     {
       "kind": "ensureIssue",
@@ -207,8 +203,7 @@
       ],
       "assignees": [],
       "milestone": null,
-      "fields": [],
-      "fieldFallbackLabels": []
+      "fields": []
     },
     {
       "kind": "ensureIssue",
@@ -223,8 +218,7 @@
       ],
       "assignees": [],
       "milestone": null,
-      "fields": [],
-      "fieldFallbackLabels": []
+      "fields": []
     },
     {
       "kind": "ensureSubIssue",
@@ -350,7 +344,7 @@
   "warnings": [
     {
       "code": "attachments-access",
-      "message": "Will create acme/app-attachments with the same visibility as app. Collaborator/team access is not copied; grant it to match the main repo."
+      "message": "Will create acme/app-attachments as private (the most restrictive of the target repos). Collaborator/team access is not copied; grant it to match the target repos."
     },
     {
       "code": "unmapped-user",

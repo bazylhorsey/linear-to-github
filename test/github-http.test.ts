@@ -107,4 +107,55 @@ describe("GitHub HTTP adapter", () => {
       message: expect.stringMatching(/Check the token's permissions/),
     });
   });
+
+  it("sends the pinned REST API version header", async () => {
+    let version: string | null = null;
+    server.use(http.get(`${API}/user`, ({ request }) => {
+      version = request.headers.get("x-github-api-version");
+      return HttpResponse.json({ login: "migrator" });
+    }));
+    expect(await new OctokitReader(gh(), "acme").authenticatedLogin()).toBe("migrator");
+    expect(version).toBe("2022-11-28");
+  });
+
+  it("falls back to the top-level tree when the attachments repo is too big to list recursively", async () => {
+    const A = `${API}/repos/acme/app-attachments`;
+    server.use(
+      http.get(A, () => HttpResponse.json({ id: 2, private: true, visibility: "private", owner: { type: "Organization" }, default_branch: "main" })),
+      http.get(`${A}/git/trees/main`, ({ request }) =>
+        new URL(request.url).searchParams.get("recursive")
+          ? HttpResponse.json({ truncated: true, tree: [] })
+          : HttpResponse.json({ truncated: false, tree: [{ path: "abc123", type: "tree" }, { path: "README.md", type: "blob" }] }),
+      ),
+    );
+    const paths = (await new OctokitReader(gh(), "acme").listRepoPaths("app-attachments"))!;
+    expect(paths.has("abc123/screen.png")).toBe(true); // content-addressed directory present
+    expect(paths.has("def456/other.png")).toBe(false);
+    paths.add("def456/other.png");
+    expect(paths.has("def456/other.png")).toBe(true);
+  });
+
+  it("makes a first commit when the attachments repo exists but is empty", async () => {
+    const A = `${API}/repos/acme/app-attachments`;
+    let initialized = false;
+    const calls: string[] = [];
+    server.use(
+      http.get(A, () => HttpResponse.json({ default_branch: "main" })),
+      http.get(`${A}/git/ref/heads/main`, () =>
+        initialized ? HttpResponse.json({ object: { sha: "c0" } }) : HttpResponse.json({ message: "Git Repository is empty." }, { status: 409 }),
+      ),
+      http.put(`${A}/contents/README.md`, () => {
+        initialized = true;
+        calls.push("init");
+        return HttpResponse.json({}, { status: 201 });
+      }),
+      http.get(`${A}/git/commits/c0`, () => HttpResponse.json({ sha: "c0", tree: { sha: "t0" } })),
+      http.post(`${A}/git/blobs`, () => (calls.push("blob"), HttpResponse.json({ sha: "b1" }, { status: 201 }))),
+      http.post(`${A}/git/trees`, () => (calls.push("tree"), HttpResponse.json({ sha: "t1" }, { status: 201 }))),
+      http.post(`${A}/git/commits`, () => (calls.push("commit"), HttpResponse.json({ sha: "c1" }, { status: 201 }))),
+      http.patch(`${A}/git/refs/heads/main`, () => (calls.push("ref"), HttpResponse.json({}))),
+    );
+    await new OctokitWriter(gh(), "acme", budget()).commitFiles("app-attachments", [{ path: "abc/f.png", content: Buffer.from("x") }], "add");
+    expect(calls).toEqual(["init", "blob", "tree", "commit", "ref"]);
+  });
 });

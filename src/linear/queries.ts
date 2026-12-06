@@ -51,12 +51,14 @@ export const CYCLES = /* GraphQL */ `
 const COMMENT_FIELDS = `id body createdAt user { id } botActor { name } parent { id }`;
 
 // includeArchived: true — otherwise auto-archived closed issues silently drop out.
+// It also returns *trashed* (deleted, in the 30-day grace period) issues, which
+// are archived too; extract drops those via `trashed`.
 export const ISSUES = /* GraphQL */ `
   query Issues($after: String, $filter: IssueFilter) {
     issues(first: ${ISSUE_PAGE}, after: $after, includeArchived: true, filter: $filter, orderBy: createdAt) {
       nodes {
         id identifier number title description url
-        createdAt startedAt completedAt canceledAt archivedAt
+        createdAt startedAt completedAt canceledAt archivedAt trashed
         priority estimate dueDate
         team { key }
         state { name type }

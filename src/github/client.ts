@@ -22,11 +22,10 @@ export interface ClientOptions {
 export function createGitHub(o: ClientOptions): GitHub {
   const log = o.log ?? (() => {});
   const max = o.maxRateLimitRetries ?? 8;
-  return new GitHubOctokit({
+  const octokit = new GitHubOctokit({
     auth: o.token,
     baseUrl: o.baseUrl,
     userAgent: "linear-to-github",
-    request: { headers: { "x-github-api-version": "2022-11-28" } },
     throttle: {
       onRateLimit: (retryAfter, options, _o, count) => {
         log(`GitHub rate limit hit on ${options.method} ${options.url}; waiting ${retryAfter}s (retry ${count + 1}/${max})`);
@@ -39,7 +38,15 @@ export function createGitHub(o: ClientOptions): GitHub {
     },
     retry: { doNotRetry: [400, 401, 403, 404, 409, 410, 422, 429, 451] },
   });
+  // Pin the REST API version explicitly (2022-11-28 is also GitHub's default)
+  // so a future default can't change behaviour under us.
+  octokit.hook.before("request", (options) => {
+    options.headers["x-github-api-version"] = API_VERSION;
+  });
+  return octokit;
 }
+
+export const API_VERSION = "2022-11-28";
 
 /**
  * Errors that retrying op after op can't fix abort the run instead of failing

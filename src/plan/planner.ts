@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { repoForTeam, targetRepos, type Config } from "../config";
 import { renderIn } from "../github/refs";
-import type { MigrationState } from "../github/types";
+import { moreVisible, mostRestrictive, type MigrationState } from "../github/types";
 import type { LinearIssue, LinearUser, Snapshot } from "../snapshot";
 import {
   findUploadUrls,
@@ -14,22 +14,24 @@ import {
   transformMarkdown,
   type TransformContext,
 } from "./markdown";
-import { fieldMapper, PRIORITY_NAMES } from "./fields";
+import { estimateLabel, fieldMapper, fieldsSatisfied, priorityLabel } from "./fields";
 import { stateSatisfied } from "./status";
-import { writesFor, type NativeStatus, type Op, type Plan, type PlanWarning, type PlannedFile, type TargetState } from "./ops";
+import { isDone, writesFor, type DoneIndex, type NativeStatus, type Op, type Plan, type PlanWarning, type PlannedFile, type TargetState } from "./ops";
 
 /** GitHub refuses files over 100 MB in a repository. */
 export const MAX_FILE_BYTES = 100 * 1024 * 1024;
 const FILES_PER_COMMIT = 25;
 const BYTES_PER_COMMIT = 40 * 1024 * 1024;
+/** GitHub: "You can add up to 100 sub-issues per parent issue." */
+export const MAX_SUB_ISSUES = 100;
 
 export interface PlanInput {
   snapshot: Snapshot;
   config: Config;
   /** Reconciled target repos; null means "assume empty" (offline planning). */
   state: MigrationState | null;
-  /** Op ids the journal already records as done. */
-  done: ReadonlySet<string>;
+  /** Ops the journal already records as done (see effectiveDone). */
+  done: DoneIndex;
   /** Per repo, GitHub logins (lowercase) that can be assigned there; null = not checked. */
   assignable: ReadonlyMap<string, ReadonlySet<string>> | null;
   now: string;
@@ -43,7 +45,7 @@ export function plan(input: PlanInput): Plan {
   const warnings: PlanWarning[] = [];
   const ops: Op[] = [];
   const push = (op: Op) => {
-    if (!done.has(op.id)) ops.push(op);
+    if (!isDone(done, op)) ops.push(op);
   };
 
   const teams = new Set(config.teams);
@@ -63,11 +65,15 @@ export function plan(input: PlanInput): Plan {
 
   // ── Labels ─────────────────────────────────────────────────────────────────
   const labelOps = new Map<string, Op & { kind: "ensureLabel" }>();
+  const warnedLabels = new Set<string>();
   const wantLabel = (repo: string, rawName: string, color: string, description = ""): string => {
     let name = rawName.trim();
-    if (name.length > 50) {
-      warnings.push({ code: "label-truncated", message: `Label "${name}" truncated to 50 characters` });
-      name = name.slice(0, 50);
+    if ([...name].length > 50) {
+      if (!warnedLabels.has(name)) {
+        warnedLabels.add(name);
+        warnings.push({ code: "label-truncated", message: `Label "${name}" truncated to 50 characters` });
+      }
+      name = [...name].slice(0, 50).join("");
     }
     const key = `${repo}:${name.toLowerCase()}`;
     if (!labelOps.has(key) && !state?.repos.get(repo)?.labels.has(name.toLowerCase())) {
@@ -107,6 +113,19 @@ export function plan(input: PlanInput): Plan {
   };
 
   // ── Attachments ────────────────────────────────────────────────────────────
+  // Files from every target repo share one attachments repo, so it must be at
+  // least as private as the most private of them.
+  const targetMetas = state ? [...state.repos.values()].map((r) => r.meta) : [];
+  const needed = targetMetas.length ? mostRestrictive(targetMetas) : null;
+  const existingAttachments = state?.attachmentsRepoMeta ?? null;
+  let attachmentsMode = config.attachments;
+  if (attachmentsMode === "repo" && existingAttachments && needed && moreVisible(existingAttachments.visibility, needed.visibility)) {
+    warnings.push({
+      code: "attachments-visibility",
+      message: `${config.owner}/${config.attachmentsRepo} is ${existingAttachments.visibility} but a target repo is ${needed.visibility}; not uploading attachments there (links stay pointing at Linear). Make it ${needed.visibility}, or set attachmentsRepo to another repo.`,
+    });
+    attachmentsMode = "none";
+  }
   const files = new Map(snapshot.files.map((f) => [f.url, f]));
   const uploadUrls = new Map<string, string>();
   const neededFiles = new Map<string, PlannedFile>(); // by path
@@ -117,7 +136,7 @@ export function plan(input: PlanInput): Plan {
       warnings.push({ code: "missing-file", message: `Attachment was not downloaded, link left pointing at Linear: ${url}` });
       continue;
     }
-    if (config.attachments === "none") continue;
+    if (attachmentsMode === "none") continue;
     if (f.size > MAX_FILE_BYTES) {
       warnings.push({ code: "oversized-file", message: `${f.filename} is ${(f.size / 1e6).toFixed(1)} MB, over GitHub's 100 MB limit; link left pointing at Linear` });
       continue;
@@ -131,7 +150,7 @@ export function plan(input: PlanInput): Plan {
     attachmentOps.push({ kind: "ensureAttachmentRepo", id: "attachments:repo", name: config.attachmentsRepo });
     warnings.push({
       code: "attachments-access",
-      message: `Will create ${config.owner}/${config.attachmentsRepo} with the same visibility as ${config.repo}. Collaborator/team access is not copied; grant it to match the main repo.`,
+      message: `Will create ${config.owner}/${config.attachmentsRepo} as ${needed?.visibility ?? "private"} (the most restrictive of the target repos). Collaborator/team access is not copied; grant it to match the target repos.`,
     });
   }
   let batch: PlannedFile[] = [];
@@ -179,6 +198,23 @@ export function plan(input: PlanInput): Plan {
   const fullyRendered = (template: string, current: string, here: string) =>
     !!state && tokenTargets(template).every((t) => state.issues.has(t)) && sameBody(current, renderIn(state, template, here));
 
+  // ── Sub-issue limit ────────────────────────────────────────────────────────
+  // Children past GitHub's per-parent limit get a footer note instead of a link.
+  const overLimit = new Set<string>();
+  const childCount = new Map<string, number>();
+  for (const issue of issues) {
+    if (!issue.parentId || !included.has(issue.parentId)) continue;
+    const n = (childCount.get(issue.parentId) ?? 0) + 1;
+    childCount.set(issue.parentId, n);
+    if (n > MAX_SUB_ISSUES) overLimit.add(issue.id);
+  }
+  for (const [parentId, n] of childCount) {
+    if (n > MAX_SUB_ISSUES) {
+      const parent = included.get(parentId)!;
+      warnings.push({ code: "sub-issue-limit", linear: parent.identifier, message: `${parent.identifier} has ${n} sub-issues; GitHub allows ${MAX_SUB_ISSUES} per parent, so ${n - MAX_SUB_ISSUES} are noted in their footers instead of linked` });
+    }
+  }
+
   // ── Issue fields ───────────────────────────────────────────────────────────
   const fields = fieldMapper(state?.issueFields ?? null, config.issueFields);
 
@@ -193,17 +229,11 @@ export function plan(input: PlanInput): Plan {
       if (n) labels.push(n);
     }
     const mapped = fields.map(issue);
-    const fieldFallbackLabels: string[] = [];
-    const priorityLabel = PRIORITY_NAMES[issue.priority] && `priority: ${PRIORITY_NAMES[issue.priority]}`;
-    const estimateLabel = issue.estimate != null && `estimate: ${issue.estimate}`;
-    if (priorityLabel) {
-      if (mapped.replaced.priority) fieldFallbackLabels.push(priorityLabel);
-      else labels.push(wantLabel(repo, priorityLabel, PRIORITY_COLOR[issue.priority]!));
-    }
-    if (estimateLabel) {
-      if (mapped.replaced.estimate) fieldFallbackLabels.push(estimateLabel);
-      else labels.push(wantLabel(repo, estimateLabel, "ededed"));
-    }
+    // Priority/estimate become labels unless an org issue field carries them.
+    const pLabel = priorityLabel(issue);
+    const eLabel = estimateLabel(issue);
+    if (pLabel && !mapped.replaced.priority) labels.push(wantLabel(repo, pLabel, PRIORITY_COLOR[issue.priority]!));
+    if (eLabel && !mapped.replaced.estimate) labels.push(wantLabel(repo, eLabel, "ededed"));
     if (config.milestoneSource !== "project" && issue.projectName) labels.push(wantLabel(repo, `project: ${issue.projectName}`, "5319e7"));
     if (config.milestoneSource !== "cycle" && issue.cycle) labels.push(wantLabel(repo, `cycle: ${issue.teamKey} ${issue.cycle.number}`, "0e8a16"));
 
@@ -233,17 +263,20 @@ export function plan(input: PlanInput): Plan {
       .filter((r): r is LinearIssue => !!r)
       .map((r) => refToken(r.id, r.identifier));
     if (related.length) footer.push(`related: ${related.join(", ")}`);
+    if (overLimit.has(issue.id)) {
+      const parent = included.get(issue.parentId!)!;
+      footer.push(`sub-issue of ${refToken(parent.id, parent.identifier)}`);
+    }
 
     const description = issue.description ? transformMarkdown(issue.description, ctx) : "";
     const body = fit([description, "---", `<sub>${footer.join(" · ")}</sub>`].filter(Boolean).join("\n\n"), issue.identifier) + `\n\n${marker(issue.id)}`;
     const title = (config.titlePrefix ? `[${issue.identifier}] ${issue.title}` : issue.title).slice(0, 256);
 
-    if (!state?.issues.has(issue.id)) {
-      issueOps.push({ kind: "ensureIssue", id: `issue:${issue.id}`, repo, linearId: issue.id, identifier: issue.identifier, title, body, labels: [...new Set(labels)], assignees, milestone: milestoneFor(issue), fields: mapped.fields, fieldFallbackLabels });
-    } else {
-      milestoneFor(issue); // keep milestone set stable across re-plans
-    }
     const existingIssue = state?.issues.get(issue.id);
+    const issueOp: Op = { kind: "ensureIssue", id: `issue:${issue.id}`, repo, linearId: issue.id, identifier: issue.identifier, title, body, labels: [...new Set(labels)], assignees, milestone: milestoneFor(issue), fields: mapped.fields };
+    // Existing issues only need this op if a run stopped between creating the
+    // issue and adding the labels for field values GitHub dropped.
+    if (!existingIssue || !fieldsSatisfied(existingIssue, mapped.fields)) issueOps.push(issueOp);
     if (hasTokens(body) && !(existingIssue && fullyRendered(body, existingIssue.body, existingIssue.repo))) {
       bodyOps.push({ kind: "ensureIssueBody", id: `body:${issue.id}`, issue: issue.id, body });
     }
@@ -264,7 +297,7 @@ export function plan(input: PlanInput): Plan {
   // ── Relationships ──────────────────────────────────────────────────────────
   const linkOps: Op[] = [];
   for (const issue of issues) {
-    if (issue.parentId && included.has(issue.parentId)) {
+    if (issue.parentId && included.has(issue.parentId) && !overLimit.has(issue.id)) {
       linkOps.push({ kind: "ensureSubIssue", id: `subissue:${issue.id}`, parent: issue.parentId, child: issue.id });
     }
     for (const r of issue.relations) {
@@ -352,7 +385,9 @@ export function truncate(s: string, limit: number): string {
 }
 
 function safeFilename(name: string): string {
-  const cleaned = name.replace(/[\u0000-\u001f/\\:*?"<>|]+/g, "_").replace(/^\.+/, "_").slice(0, 120);
+  // Code points, not UTF-16 units: slicing through an emoji leaves a lone
+  // surrogate, which encodeURIComponent rejects.
+  const cleaned = [...name.replace(/[\u0000-\u001f/\\:*?"<>|]+/g, "_").replace(/^\.+/, "_")].slice(0, 120).join("");
   return cleaned || "file";
 }
 
