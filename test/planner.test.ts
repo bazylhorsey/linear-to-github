@@ -78,3 +78,17 @@ describe("dry-run summary", () => {
     await expect(planSummary(p) + "\n").toMatchFileSnapshot("./golden/summary.txt");
   });
 });
+
+describe("truncate", () => {
+  it("never leaves half a reference token or a lone surrogate", async () => {
+    const { truncate } = await import("../src/plan/planner");
+    const { refToken, hasTokens } = await import("../src/plan/markdown");
+    const tok = refToken("00000000-0000-4000-8000-000000000001", "ENG-1");
+    const body = `abc ${tok} def`;
+    for (let n = 0; n <= body.length; n++) {
+      const t = truncate(body, n);
+      expect(t.includes("{{l2g:") ? hasTokens(t) : true, `n=${n}`).toBe(true);
+    }
+    expect(truncate("ab😀", 3)).toBe("ab");
+  });
+});

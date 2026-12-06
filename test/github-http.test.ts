@@ -99,4 +99,12 @@ describe("GitHub HTTP adapter", () => {
     server.use(http.get(`${API}/orgs/acme/issue-fields`, () => HttpResponse.json({ message: "Not Found" }, { status: 404 })));
     expect(await new OctokitReader(gh(), "acme").listIssueFields()).toBeNull();
   });
+
+  it("aborts the run on a permission 403 instead of failing op after op", async () => {
+    server.use(http.post(`${R}/labels`, () => HttpResponse.json({ message: "Resource not accessible by personal access token" }, { status: 403 })));
+    await expect(new OctokitWriter(gh(), "acme", budget()).createLabel("app", "x", "ffffff", "")).rejects.toMatchObject({
+      fatal: true,
+      message: expect.stringMatching(/Check the token's permissions/),
+    });
+  });
 });

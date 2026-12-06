@@ -168,7 +168,7 @@ export function plan(input: PlanInput): Plan {
     const limit = MAX_BODY - 2_000;
     if (body.length <= limit) return body;
     warnings.push({ code: "body-truncated", linear, message: `${linear}: body is ${body.length} characters; truncated to fit GitHub's 65,536 limit` });
-    return `${body.slice(0, limit)}\n\n_…truncated during migration; see the original in Linear._`;
+    return `${truncate(body, limit)}\n\n_…truncated during migration; see the original in Linear._`;
   };
 
   /**
@@ -342,6 +342,13 @@ export function targetState(issue: LinearIssue, byIdentifier: Map<string, Linear
     case "canceled":
       return { ...base, state: "closed", stateReason: "not_planned", status: "Not planned" };
   }
+}
+
+/** Cut at `limit` without leaving half a reference token or half a surrogate pair. */
+export function truncate(s: string, limit: number): string {
+  let out = s.slice(0, limit);
+  if (/[\uD800-\uDBFF]$/.test(out)) out = out.slice(0, -1);
+  return out.replace(/\{\{l2g:[^}]*\}?$/, "");
 }
 
 function safeFilename(name: string): string {
