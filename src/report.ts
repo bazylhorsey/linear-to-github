@@ -1,5 +1,5 @@
 import type { Plan } from "./plan/ops";
-import type { RepoState } from "./github/types";
+import type { MigrationState } from "./github/types";
 import type { Snapshot } from "./snapshot";
 
 function csvCell(s: string | number): string {
@@ -8,11 +8,11 @@ function csvCell(s: string | number): string {
 }
 
 /** Linear identifier → GitHub URL, for redirects. Built from the repo itself (reconciled markers). */
-export function mappingCsv(snapshot: Snapshot, state: RepoState): string {
-  const rows = [["linear_id", "linear_url", "github_number", "github_url"]];
+export function mappingCsv(snapshot: Snapshot, state: MigrationState): string {
+  const rows = [["linear_id", "linear_url", "github_repo", "github_number", "github_url"]];
   for (const i of snapshot.issues) {
     const gh = state.issues.get(i.id);
-    if (gh) rows.push([i.identifier, i.url, String(gh.number), gh.htmlUrl]);
+    if (gh) rows.push([i.identifier, i.url, `${state.owner}/${gh.repo}`, String(gh.number), gh.htmlUrl]);
   }
   return rows.map((r) => r.map(csvCell).join(",")).join("\n") + "\n";
 }
@@ -38,7 +38,7 @@ export function planSummary(plan: Plan): string {
     ensureState: "status updates",
   };
   const files = plan.ops.reduce((n, o) => n + (o.kind === "ensureFiles" ? o.files.length : 0), 0);
-  const lines = [`Plan for ${plan.target.owner}/${plan.target.repo}:`];
+  const lines = [`Plan for ${plan.target.repos.map((r) => `${plan.target.owner}/${r}`).join(", ")}:`];
   for (const [kind, label] of Object.entries(labels)) {
     const n = plan.counts[kind];
     if (n) lines.push(`  ${String(n).padStart(6)}  ${label}${kind === "ensureFiles" ? ` (${files} files)` : ""}`);

@@ -15,7 +15,7 @@ Requires Node 22+. Set `LINEAR_API_KEY` and `GITHUB_TOKEN` in the environment (o
 Like Terraform: **extract → reconcile → plan → apply**.
 
 1. **Extract** reads Linear once, including archived issues, and caches it in `.l2g/snapshot/` (JSON plus downloaded files). Later runs reuse the cache; pass `--refresh` to re-read.
-2. **Reconcile** lists the target repo's issues, comments, labels and milestones. Every migrated issue and comment carries a hidden `<!-- linear:<uuid> -->` marker, so the repo itself records what's already done.
+2. **Reconcile** lists the target repos' issues, comments, labels and milestones, plus the org's issue fields. Every migrated issue and comment carries a hidden `<!-- linear:<uuid> -->` marker, so the repos themselves record what's already done.
 3. **Plan** is a pure function of snapshot + config + repo state. It produces an ordered list of idempotent "ensure" operations: labels and milestones first, then attachments, issues and comments, sub-issue and blocked-by links, the cross-reference rewrite pass (`ENG-123` → `#456`), and statuses last, with duplicates at the very end. The planner only gets a read-only GitHub client, so `plan` cannot write.
 4. **Apply** runs ops one at a time. Each completed op is appended (fsynced) to `.l2g/<owner>__<repo>/journal.jsonl`. If the process dies between a GitHub write and its journal line, the marker finds the object on the next run.
 
@@ -31,7 +31,9 @@ GitHub allows roughly 80 content-creating requests a minute and 500 an hour. A s
 |---|---|---|
 | `userMap` | `{}` | Linear email, user id or displayName → GitHub login. Unmapped or unassignable users are reported in the plan. |
 | `milestoneSource` / `--milestones` | `project` | `project`, `cycle` or `none`. An issue holds one milestone; the other grouping becomes `project: …` / `cycle: …` labels. |
-| `statusMode` / `--status` | `auto` | `native` uses GitHub issue statuses (Backlog, Todo, In progress, In review, Done, Not planned, Duplicate; public preview). `fallback` uses open/closed + `state_reason` + a `status: <Linear state>` label. `auto` tries native and falls back if the repo rejects it. |
+| `statusMode` / `--status` | `auto` | `native` uses GitHub issue statuses (Backlog, Todo, In progress, In review, Done, Not planned, Duplicate; public preview). `fallback` uses open/closed + `state_reason` + a `status: <Linear state>` label. `auto` uses native where available. GitHub silently ignores `status` where statuses are off, so support is detected from existing issues and from the first write's response. |
+| `issueFields` | enabled | Set the org's issue fields: Linear priority → **Priority**, estimate → **Effort**, started → **Start date**, due → **Target date**. Field names are configurable (`issueFields.names`), as is the priority mapping (`issueFields.priorityOptions`, e.g. `{"1": "P0"}`); otherwise urgent/high/medium/low or P0–P3 options are matched. Anything unmapped stays a label, and if GitHub drops the values (fields not enabled) apply switches to labels. Orgs only. |
+| `teamRepos` / `--team-repo ENG=web` | `{}` | Send a Linear team's issues to another repo under the same owner. Cross-repo references render as `owner/repo#N`; sub-issues and dependencies work across repos. |
 | `attachments` / `--attachments` | `repo` | `repo` commits Linear uploads to a sibling `<repo>-attachments` repo at content-addressed paths and rewrites links. `none` leaves links pointing at Linear (private, so they stop working for anyone without Linear access). |
 | `mentions` / `--mentions` | `plain` | `plain` renders `@alice` as "Alice Doe", so a migration doesn't ping people thousands of times. `at` renders `@github-login` for mapped users. |
 | `titlePrefix` / `--title-prefix` | `false` | Prefix titles with `[ENG-123]`. |
@@ -49,8 +51,8 @@ GitHub allows roughly 80 content-creating requests a minute and 500 an hour. A s
 | "Blocks" relation | "Blocked by" dependency |
 | "Related" relation | Footer link |
 | Duplicate | Closed as duplicate of the original |
-| Priority, estimate | `priority: …`, `estimate: …` labels |
-| Due date | Footer |
+| Priority, estimate | Priority / Effort issue fields (or `priority: …`, `estimate: …` labels) |
+| Started, due date | Start date / Target date issue fields (due date also in the footer) |
 | Workflow state | Native status (or open/closed + reason + label) |
 | `uploads.linear.app` files | Files in `<repo>-attachments` |
 
@@ -61,15 +63,17 @@ All of it lives under `.l2g/<owner>__<repo>/`:
 - `plan.json`: the full plan (every `plan` / `apply` writes one)
 - `journal.jsonl`: completed ops
 - `failures.json`: ops that failed in the last apply, with reasons
-- `mapping.csv`: `linear_id, linear_url, github_number, github_url`, for redirects
+- `mapping.csv`: `linear_id, linear_url, github_repo, github_number, github_url`, for redirects
+
+`plan --detailed-exitcode` exits 2 when there's work to do and 0 when everything is migrated, for scripts and CI.
 
 ## Known limitations
 
-- **Issue fields** (org-level Priority / Effort / Start / Target date) aren't set yet. Priority and estimate become labels.
-- **Native uploads** (the user-attachments flow used by browser drag-and-drop) aren't implemented: the endpoint is undocumented. Files go to the sibling repo. Its collaborator/team access isn't copied, so grant it to match the main repo.
-- **One target repo** per run (filter with `--team` and run once per repo to fan out).
+- **Native uploads** (the user-attachments flow used by browser drag-and-drop) aren't implemented: the endpoint is undocumented and could change without notice. Files go to the sibling repo. Its collaborator/team access isn't copied, so grant it to match the main repo.
+- **The legacy issue-import API** (one request per issue + comments, no notifications) isn't used: it's documented only in a gist. With the normal API, large migrations take ~500 writes an hour.
+- All target repos must share one owner (GitHub requires it for sub-issues).
 - Threaded comment replies are flattened, in chronological order, marked "(thread reply)".
-- Without the journal, re-running can't verify native status on open issues, so it re-sends those (idempotent) writes.
+- Issue field values are sent as option names and `YYYY-MM-DD` dates; GitHub's docs don't pin down the format for single-select and date fields, so apply checks the response and falls back to labels if they don't stick.
 
 ## Development
 
@@ -80,9 +84,13 @@ npm test          # vitest: planner golden files, crash/resume, msw HTTP adapter
 npm run build     # esbuild → dist/cli.js (single file, zero runtime dependencies)
 ```
 
-`test/crash-resume.test.ts` is the important one: for every k, it crashes right after GitHub accepts write k, resumes, and asserts the end state matches an uninterrupted run with no duplicates. It runs once with the journal kept and once with it lost. Golden files live in `test/golden/`; run `npx vitest run -u` after an intended change to planner output.
+`test/crash-resume.test.ts` is the important one: for every k, it crashes right after GitHub accepts write k, resumes, and asserts the end state matches an uninterrupted run with no duplicates. It runs with the journal kept and with it lost, across four scenarios: native status, statuses unavailable, org issue fields, and team fan-out. Golden files live in `test/golden/`; run `npx vitest run -u` after an intended change to planner output.
 
 The package ships as one bundled file because npm skips dependency install scripts by default, and a native dependency would break `npx linear-to-github`.
+
+### Canary
+
+`.github/workflows/canary.yml` runs nightly against a real sandbox: it creates a throwaway repo, migrates a small Linear team, checks that a re-plan is empty, re-applies with the journal deleted, and deletes the repos. It's skipped until you set `vars.L2G_CANARY_ORG`, `vars.L2G_CANARY_LINEAR_TEAM`, `secrets.L2G_CANARY_GITHUB_TOKEN` and `secrets.L2G_CANARY_LINEAR_API_KEY` (details in the workflow file).
 
 ### Releasing
 

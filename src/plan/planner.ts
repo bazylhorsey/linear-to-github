@@ -1,15 +1,20 @@
-import type { Config } from "../config";
-import type { RepoState } from "../github/types";
+import { repoForTeam, targetRepos, type Config } from "../config";
+import { renderIn } from "../github/refs";
+import type { MigrationState } from "../github/types";
 import type { LinearIssue, LinearUser, Snapshot } from "../snapshot";
 import {
   findUploadUrls,
   hasTokens,
   marker,
+  sameBody,
+  tokenTargets,
   MAX_BODY,
   refToken,
   transformMarkdown,
   type TransformContext,
 } from "./markdown";
+import { fieldMapper, PRIORITY_NAMES } from "./fields";
+import { stateSatisfied } from "./status";
 import { writesFor, type NativeStatus, type Op, type Plan, type PlanWarning, type PlannedFile, type TargetState } from "./ops";
 
 /** GitHub refuses files over 100 MB in a repository. */
@@ -20,16 +25,15 @@ const BYTES_PER_COMMIT = 40 * 1024 * 1024;
 export interface PlanInput {
   snapshot: Snapshot;
   config: Config;
-  /** Reconciled target repo; null means "assume empty" (offline planning). */
-  state: RepoState | null;
+  /** Reconciled target repos; null means "assume empty" (offline planning). */
+  state: MigrationState | null;
   /** Op ids the journal already records as done. */
   done: ReadonlySet<string>;
-  /** GitHub logins that can be assigned in the target repo; null = not checked. */
-  assignable: ReadonlySet<string> | null;
+  /** Per repo, GitHub logins (lowercase) that can be assigned there; null = not checked. */
+  assignable: ReadonlyMap<string, ReadonlySet<string>> | null;
   now: string;
 }
 
-const PRIORITY: Record<number, string> = { 1: "urgent", 2: "high", 3: "medium", 4: "low" };
 const PRIORITY_COLOR: Record<number, string> = { 1: "b60205", 2: "d93f0b", 3: "fbca04", 4: "c5def5" };
 
 /** Pure: same input, same plan. */
@@ -47,6 +51,7 @@ export function plan(input: PlanInput): Plan {
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.identifier.localeCompare(b.identifier));
   const included = new Map(issues.map((i) => [i.id, i]));
   const byIdentifier = new Map(issues.map((i) => [i.identifier, i]));
+  const repoOf = (i: LinearIssue) => repoForTeam(config, i.teamKey);
 
   // ── Users ──────────────────────────────────────────────────────────────────
   const users = new Map(snapshot.users.map((u) => [u.id, u]));
@@ -57,23 +62,23 @@ export function plan(input: PlanInput): Plan {
 
   // ── Labels ─────────────────────────────────────────────────────────────────
   const labelOps = new Map<string, Op & { kind: "ensureLabel" }>();
-  const wantLabel = (rawName: string, color: string, description = ""): string => {
+  const wantLabel = (repo: string, rawName: string, color: string, description = ""): string => {
     let name = rawName.trim();
     if (name.length > 50) {
       warnings.push({ code: "label-truncated", message: `Label "${name}" truncated to 50 characters` });
       name = name.slice(0, 50);
     }
-    const key = name.toLowerCase();
-    if (!labelOps.has(key) && !state?.labels.has(key)) {
-      labelOps.set(key, { kind: "ensureLabel", id: `label:${key}`, name, color: color.replace(/^#/, "").toLowerCase(), description: description.slice(0, 100) });
+    const key = `${repo}:${name.toLowerCase()}`;
+    if (!labelOps.has(key) && !state?.repos.get(repo)?.labels.has(name.toLowerCase())) {
+      labelOps.set(key, { kind: "ensureLabel", id: `label:${key}`, repo, name, color: color.replace(/^#/, "").toLowerCase(), description: description.slice(0, 100) });
     }
     return name;
   };
   const linearLabels = new Map(snapshot.labels.map((l) => [l.id, l]));
-  const labelName = (id: string): string | null => {
+  const labelName = (repo: string, id: string): string | null => {
     const l = linearLabels.get(id);
     if (!l) return null;
-    return wantLabel(l.parentName ? `${l.parentName}/${l.name}` : l.name, l.color, l.description ?? "");
+    return wantLabel(repo, l.parentName ? `${l.parentName}/${l.name}` : l.name, l.color, l.description ?? "");
   };
 
   // ── Milestones (one per issue: projects OR cycles; the other becomes labels) ──
@@ -81,20 +86,21 @@ export function plan(input: PlanInput): Plan {
   const projects = new Map(snapshot.projects.map((p) => [p.name, p]));
   const cycles = new Map(snapshot.cycles.map((c) => [`${c.teamKey}:${c.number}`, c]));
   const cycleTitle = (i: LinearIssue) => `${i.teamKey} Cycle ${i.cycle!.number}${i.cycle!.name ? `: ${i.cycle!.name}` : ""}`;
-  const wantMilestone = (title: string, description: string, dueOn: string | null, closed: boolean) => {
-    if (!milestoneOps.has(title) && !state?.milestones.has(title)) {
-      milestoneOps.set(title, { kind: "ensureMilestone", id: `milestone:${title}`, title, description, dueOn, closed });
+  const wantMilestone = (repo: string, title: string, description: string, dueOn: string | null, closed: boolean) => {
+    const key = `${repo}:${title}`;
+    if (!milestoneOps.has(key) && !state?.repos.get(repo)?.milestones.has(title)) {
+      milestoneOps.set(key, { kind: "ensureMilestone", id: `milestone:${key}`, repo, title, description, dueOn, closed });
     }
     return title;
   };
   const milestoneFor = (i: LinearIssue): string | null => {
     if (config.milestoneSource === "project" && i.projectName) {
       const p = projects.get(i.projectName);
-      return wantMilestone(i.projectName, p?.description ?? "", p?.targetDate ?? null, p?.state === "completed" || p?.state === "canceled");
+      return wantMilestone(repoOf(i), i.projectName, p?.description ?? "", p?.targetDate ?? null, p?.state === "completed" || p?.state === "canceled");
     }
     if (config.milestoneSource === "cycle" && i.cycle) {
       const c = cycles.get(`${i.teamKey}:${i.cycle.number}`);
-      return wantMilestone(cycleTitle(i), "", c?.endsAt ?? null, !!c?.endsAt && c.endsAt < snapshot.extractedAt);
+      return wantMilestone(repoOf(i), cycleTitle(i), "", c?.endsAt ?? null, !!c?.endsAt && c.endsAt < snapshot.extractedAt);
     }
     return null;
   };
@@ -161,19 +167,41 @@ export function plan(input: PlanInput): Plan {
     return `${body.slice(0, limit)}\n\n_…truncated during migration; see the original in Linear._`;
   };
 
+  /**
+   * A rewrite is only provably done when every referenced issue exists (else
+   * both renders fall back to "ENG-1" and would compare equal) and the body
+   * already matches the full render.
+   */
+  const fullyRendered = (template: string, current: string, here: string) =>
+    !!state && tokenTargets(template).every((t) => state.issues.has(t)) && sameBody(current, renderIn(state, template, here));
+
+  // ── Issue fields ───────────────────────────────────────────────────────────
+  const fields = fieldMapper(state?.issueFields ?? null, config.issueFields);
+
   // ── Issues and comments ────────────────────────────────────────────────────
   const issueOps: Op[] = [];
   const bodyOps: Op[] = [];
   for (const issue of issues) {
+    const repo = repoOf(issue);
     const labels: string[] = [];
     for (const id of issue.labelIds) {
-      const n = labelName(id);
+      const n = labelName(repo, id);
       if (n) labels.push(n);
     }
-    if (PRIORITY[issue.priority]) labels.push(wantLabel(`priority: ${PRIORITY[issue.priority]}`, PRIORITY_COLOR[issue.priority]!));
-    if (issue.estimate != null) labels.push(wantLabel(`estimate: ${issue.estimate}`, "ededed"));
-    if (config.milestoneSource !== "project" && issue.projectName) labels.push(wantLabel(`project: ${issue.projectName}`, "5319e7"));
-    if (config.milestoneSource !== "cycle" && issue.cycle) labels.push(wantLabel(`cycle: ${issue.teamKey} ${issue.cycle.number}`, "0e8a16"));
+    const mapped = fields.map(issue);
+    const fieldFallbackLabels: string[] = [];
+    const priorityLabel = PRIORITY_NAMES[issue.priority] && `priority: ${PRIORITY_NAMES[issue.priority]}`;
+    const estimateLabel = issue.estimate != null && `estimate: ${issue.estimate}`;
+    if (priorityLabel) {
+      if (mapped.replaced.priority) fieldFallbackLabels.push(priorityLabel);
+      else labels.push(wantLabel(repo, priorityLabel, PRIORITY_COLOR[issue.priority]!));
+    }
+    if (estimateLabel) {
+      if (mapped.replaced.estimate) fieldFallbackLabels.push(estimateLabel);
+      else labels.push(wantLabel(repo, estimateLabel, "ededed"));
+    }
+    if (config.milestoneSource !== "project" && issue.projectName) labels.push(wantLabel(repo, `project: ${issue.projectName}`, "5319e7"));
+    if (config.milestoneSource !== "cycle" && issue.cycle) labels.push(wantLabel(repo, `cycle: ${issue.teamKey} ${issue.cycle.number}`, "0e8a16"));
 
     const assignees: string[] = [];
     if (issue.assigneeId) {
@@ -184,10 +212,11 @@ export function plan(input: PlanInput): Plan {
           warnedUsers.add(issue.assigneeId);
           warnings.push({ code: "unmapped-user", message: `Linear user "${u?.name ?? issue.assigneeId}" (${u?.email ?? "no email"}) has no GitHub login in userMap; their issues will be unassigned` });
         }
-      } else if (input.assignable && !input.assignable.has(login.toLowerCase())) {
-        if (!warnedUsers.has(issue.assigneeId)) {
-          warnedUsers.add(issue.assigneeId);
-          warnings.push({ code: "unassignable-user", message: `GitHub user "${login}" can't be assigned in ${config.owner}/${config.repo}; their issues will be unassigned` });
+      } else if (input.assignable && !input.assignable.get(repo)?.has(login.toLowerCase())) {
+        const key = `${repo}:${issue.assigneeId}`;
+        if (!warnedUsers.has(key)) {
+          warnedUsers.add(key);
+          warnings.push({ code: "unassignable-user", message: `GitHub user "${login}" can't be assigned in ${config.owner}/${repo}; their issues there will be unassigned` });
         }
       } else assignees.push(login);
     }
@@ -206,11 +235,14 @@ export function plan(input: PlanInput): Plan {
     const title = (config.titlePrefix ? `[${issue.identifier}] ${issue.title}` : issue.title).slice(0, 256);
 
     if (!state?.issues.has(issue.id)) {
-      issueOps.push({ kind: "ensureIssue", id: `issue:${issue.id}`, linearId: issue.id, identifier: issue.identifier, title, body, labels: [...new Set(labels)], assignees, milestone: milestoneFor(issue) });
+      issueOps.push({ kind: "ensureIssue", id: `issue:${issue.id}`, repo, linearId: issue.id, identifier: issue.identifier, title, body, labels: [...new Set(labels)], assignees, milestone: milestoneFor(issue), fields: mapped.fields, fieldFallbackLabels });
     } else {
       milestoneFor(issue); // keep milestone set stable across re-plans
     }
-    if (hasTokens(body)) bodyOps.push({ kind: "ensureIssueBody", id: `body:${issue.id}`, issue: issue.id, body });
+    const existingIssue = state?.issues.get(issue.id);
+    if (hasTokens(body) && !(existingIssue && fullyRendered(body, existingIssue.body, existingIssue.repo))) {
+      bodyOps.push({ kind: "ensureIssueBody", id: `body:${issue.id}`, issue: issue.id, body });
+    }
 
     const comments = [...issue.comments].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
     for (const c of comments) {
@@ -218,7 +250,10 @@ export function plan(input: PlanInput): Plan {
       const head = `<sub>${author} commented on Linear on ${c.createdAt.slice(0, 10)}${c.parentId ? " (thread reply)" : ""}</sub>`;
       const cbody = fit(`${head}\n\n${transformMarkdown(c.body, ctx)}`, `${issue.identifier} comment`) + `\n\n${marker(c.id)}`;
       if (!state?.comments.has(c.id)) issueOps.push({ kind: "ensureComment", id: `comment:${c.id}`, linearId: c.id, issue: issue.id, body: cbody });
-      if (hasTokens(cbody)) bodyOps.push({ kind: "ensureCommentBody", id: `commentbody:${c.id}`, comment: c.id, body: cbody });
+      const existingComment = state?.comments.get(c.id);
+      if (hasTokens(cbody) && !(existingComment && fullyRendered(cbody, existingComment.body, existingComment.repo))) {
+        bodyOps.push({ kind: "ensureCommentBody", id: `commentbody:${c.id}`, comment: c.id, body: cbody });
+      }
     }
   }
 
@@ -239,12 +274,12 @@ export function plan(input: PlanInput): Plan {
   // ── Status: last, after assignees (which bump Backlog → Todo); duplicates after everything else ──
   const stateOps: Op[] = [];
   const dupOps: Op[] = [];
+  const nativeExpected = config.statusMode === "native" || (config.statusMode === "auto" && state?.statusSupported === true);
   for (const issue of issues) {
     const target = targetState(issue, byIdentifier);
     const op: Op = { kind: "ensureState", id: `state:${issue.id}`, issue: issue.id, target };
     const existing = state?.issues.get(issue.id);
-    // Closed issues can be verified from the list response; open ones may still need a status write.
-    if (existing && target.state === "closed" && existing.state === "closed" && existing.stateReason === target.stateReason) continue;
+    if (existing && stateSatisfied(existing, target, nativeExpected)) continue;
     (target.duplicateOf ? dupOps : stateOps).push(op);
   }
 
@@ -259,8 +294,9 @@ export function plan(input: PlanInput): Plan {
     ...dupOps,
   ]) push(op);
 
-  if (config.statusMode === "auto") {
-    warnings.push({ code: "status-detection", message: "Native issue status (public preview) will be tried on the first status write; if the repo rejects it, open/closed + state_reason + a label is used instead" });
+  warnings.push(...fields.warnings);
+  if (config.statusMode === "auto" && state?.statusSupported !== true && ops.some((o) => o.kind === "ensureState")) {
+    warnings.push({ code: "status-detection", message: "Couldn't confirm native issue status (public preview) from existing issues; it will be tried on the first status write, falling back to open/closed + state_reason + a label if GitHub ignores it" });
   }
 
   const counts: Record<string, number> = {};
@@ -270,7 +306,7 @@ export function plan(input: PlanInput): Plan {
   return {
     version: 1,
     createdAt: input.now,
-    target: { owner: config.owner, repo: config.repo },
+    target: { owner: config.owner, repo: config.repo, repos: targetRepos(config) },
     ops,
     warnings,
     counts,

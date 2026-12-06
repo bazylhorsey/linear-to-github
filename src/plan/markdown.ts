@@ -33,25 +33,28 @@ export function urlToken(uuid: string, fallbackUrl: string): string {
   return `{{l2g:url:${uuid}:${encodeURIComponent(fallbackUrl)}}}`;
 }
 
-const TOKEN_RE = /\{\{l2g:(ref|url):([0-9a-f-]{36}):([^}]*)\}\}/g;
+// A fresh RegExp per use: a shared global regex carries lastIndex between
+// calls, which once made tokenTargets() silently miss tokens.
+const TOKEN_SRC = String.raw`\{\{l2g:(ref|url):([0-9a-f-]{36}):([^}]*)\}\}`;
+const tokenRe = () => new RegExp(TOKEN_SRC, "g");
 
 export function hasTokens(template: string): boolean {
-  TOKEN_RE.lastIndex = 0;
-  return TOKEN_RE.test(template);
+  return new RegExp(TOKEN_SRC).test(template);
 }
 
 export function tokenTargets(template: string): string[] {
-  return [...template.matchAll(TOKEN_RE)].map((m) => m[2]!);
+  return [...template.matchAll(tokenRe())].map((m) => m[2]!);
 }
 
+/** `ref` is how to write the issue from where the template is rendered: "#12" or "owner/repo#12". */
 export interface RefLookup {
-  (linearUuid: string): { number: number; htmlUrl: string } | undefined;
+  (linearUuid: string): { ref: string; htmlUrl: string } | undefined;
 }
 
 export function renderTemplate(template: string, lookup: RefLookup): string {
-  return template.replace(TOKEN_RE, (_all, kind: string, uuid: string, extra: string) => {
+  return template.replace(tokenRe(), (_all, kind: string, uuid: string, extra: string) => {
     const hit = lookup(uuid);
-    if (kind === "ref") return hit ? `#${hit.number}` : extra;
+    if (kind === "ref") return hit ? hit.ref : extra;
     return hit ? hit.htmlUrl : decodeURIComponent(extra);
   });
 }

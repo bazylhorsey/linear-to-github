@@ -12,7 +12,7 @@ const linear = graphql.link("https://api.linear.app/graphql");
 const page = (nodes: unknown[], endCursor: string | null = null) => ({ nodes, pageInfo: { hasNextPage: !!endCursor, endCursor } });
 const issueNode = (n: number, extra: Record<string, unknown> = {}) => ({
   id: `uuid-${n}`, identifier: `ENG-${n}`, number: n, title: `Issue ${n}`, description: null, url: `https://linear.app/acme/issue/ENG-${n}`,
-  createdAt: `2026-01-0${n}T00:00:00.000Z`, completedAt: null, canceledAt: null, archivedAt: null, priority: 0, estimate: null, dueDate: null,
+  createdAt: `2026-01-0${n}T00:00:00.000Z`, startedAt: null, completedAt: null, canceledAt: null, archivedAt: null, priority: 0, estimate: null, dueDate: null,
   team: { key: "ENG" }, state: { name: "Todo", type: "unstarted" }, creator: null, assignee: null, parent: null, project: null, cycle: null,
   labels: { nodes: [], pageInfo: { hasNextPage: false } }, relations: { nodes: [], pageInfo: { hasNextPage: false } }, comments: page([]),
   ...extra,

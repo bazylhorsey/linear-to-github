@@ -53,6 +53,7 @@ export interface LinearIssue {
   description: string | null;
   url: string;
   createdAt: string;
+  startedAt: string | null;
   completedAt: string | null;
   canceledAt: string | null;
   archivedAt: string | null;

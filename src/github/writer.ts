@@ -1,6 +1,6 @@
 import { markFatal, type GitHub } from "./client";
-import { toIssue } from "./reader";
-import type { GhComment, GhIssue, GitHubWriter, IssuePatch, NewFile } from "./types";
+import { toComment, toIssue } from "./reader";
+import type { GhComment, GhIssue, GitHubWriter, IssuePatch, NewFile, NewIssue } from "./types";
 import type { WriteBudget } from "./write-budget";
 
 /**
@@ -12,7 +12,6 @@ export class OctokitWriter implements GitHubWriter {
   constructor(
     private readonly gh: GitHub,
     private readonly owner: string,
-    private readonly repo: string,
     private readonly budget: WriteBudget,
     private readonly onWrite: () => void = () => {},
   ) {}
@@ -23,7 +22,6 @@ export class OctokitWriter implements GitHubWriter {
     try {
       const res = await this.gh.request(route, {
         owner: this.owner,
-        repo: this.repo,
         ...params,
         ...(opts.noRetry ? { request: { retries: 0 } } : {}),
       });
@@ -33,36 +31,36 @@ export class OctokitWriter implements GitHubWriter {
     }
   }
 
-  async createLabel(name: string, color: string, description: string) {
-    await this.send("POST /repos/{owner}/{repo}/labels", { name, color, description });
+  async createLabel(repo: string, name: string, color: string, description: string) {
+    await this.send("POST /repos/{owner}/{repo}/labels", { repo, name, color, description });
   }
-  async createMilestone(m: { title: string; description: string; due_on?: string; state: "open" | "closed" }) {
-    const r = await this.send("POST /repos/{owner}/{repo}/milestones", m);
+  async createMilestone(repo: string, m: { title: string; description: string; due_on?: string; state: "open" | "closed" }) {
+    const r = await this.send("POST /repos/{owner}/{repo}/milestones", { repo, ...m });
     return { number: r.number as number };
   }
-  async createIssue(i: { title: string; body: string; labels: string[]; assignees: string[]; milestone?: number }): Promise<GhIssue> {
-    return toIssue(await this.send("POST /repos/{owner}/{repo}/issues", i, { noRetry: true }));
+  async createIssue(repo: string, i: NewIssue): Promise<GhIssue> {
+    return toIssue(repo, await this.send("POST /repos/{owner}/{repo}/issues", { repo, ...i }, { noRetry: true }));
   }
-  async updateIssue(issue_number: number, patch: IssuePatch): Promise<GhIssue> {
-    return toIssue(await this.send("PATCH /repos/{owner}/{repo}/issues/{issue_number}", { issue_number, ...patch }));
+  async updateIssue(repo: string, issue_number: number, patch: IssuePatch): Promise<GhIssue> {
+    return toIssue(repo, await this.send("PATCH /repos/{owner}/{repo}/issues/{issue_number}", { repo, issue_number, ...patch }));
   }
-  async createComment(issue_number: number, body: string): Promise<GhComment> {
-    const c = await this.send("POST /repos/{owner}/{repo}/issues/{issue_number}/comments", { issue_number, body }, { noRetry: true });
-    return { id: c.id, issueNumber: issue_number, body: c.body ?? body };
+  async createComment(repo: string, issue_number: number, body: string): Promise<GhComment> {
+    const c = await this.send("POST /repos/{owner}/{repo}/issues/{issue_number}/comments", { repo, issue_number, body }, { noRetry: true });
+    return { ...toComment(repo, c), issueNumber: issue_number, body: c.body ?? body };
   }
-  async updateComment(comment_id: number, body: string) {
-    await this.send("PATCH /repos/{owner}/{repo}/issues/comments/{comment_id}", { comment_id, body });
+  async updateComment(repo: string, comment_id: number, body: string) {
+    await this.send("PATCH /repos/{owner}/{repo}/issues/comments/{comment_id}", { repo, comment_id, body });
   }
-  async addSubIssue(issue_number: number, sub_issue_id: number) {
-    await this.send("POST /repos/{owner}/{repo}/issues/{issue_number}/sub_issues", { issue_number, sub_issue_id });
+  async addSubIssue(repo: string, issue_number: number, sub_issue_id: number) {
+    await this.send("POST /repos/{owner}/{repo}/issues/{issue_number}/sub_issues", { repo, issue_number, sub_issue_id });
   }
-  async addBlockedBy(issue_number: number, issue_id: number) {
-    await this.send("POST /repos/{owner}/{repo}/issues/{issue_number}/dependencies/blocked_by", { issue_number, issue_id });
+  async addBlockedBy(repo: string, issue_number: number, issue_id: number) {
+    await this.send("POST /repos/{owner}/{repo}/issues/{issue_number}/dependencies/blocked_by", { repo, issue_number, issue_id });
   }
   async createRepo(name: string, opts: { private: boolean; visibility: string; org: boolean }) {
     const body = {
       name,
-      description: `Attachments migrated from Linear for ${this.owner}/${this.repo}`,
+      description: "Attachments migrated from Linear",
       private: opts.private,
       ...(opts.org ? { visibility: opts.visibility } : {}),
       auto_init: true, // the Git Data API can't commit to an empty repository

@@ -1,7 +1,9 @@
 import type { Config } from "./config";
-import { renderTemplate, sameBody, parseMarker } from "./plan/markdown";
+import { errorStatus, type GhError, type GhIssue, type GitHubReader, type GitHubWriter, type MigrationState, type NewIssue, type RepoInfo } from "./github/types";
+import { renderIn } from "./github/refs";
+import { parseMarker, sameBody } from "./plan/markdown";
 import type { Op, Plan } from "./plan/ops";
-import { errorStatus, type GhError, type GhIssue, type GitHubReader, type GitHubWriter, type RepoState } from "./github/types";
+import { stateSatisfied, statusLabel } from "./plan/status";
 import type { Journal, JournalEntry } from "./state/journal";
 
 /**
@@ -16,7 +18,7 @@ import type { Journal, JournalEntry } from "./state/journal";
 export interface ApplyOptions {
   plan: Plan;
   config: Config;
-  state: RepoState;
+  state: MigrationState;
   reader: GitHubReader;
   writer: GitHubWriter;
   journal: Journal;
@@ -30,8 +32,13 @@ export interface ApplyResult {
   completed: number;
   skipped: number;
   failures: { op: string; error: string }[];
+  /** Whether native issue status was used (null = no status was written). */
   nativeStatus: boolean | null;
+  /** Whether org issue fields stuck (null = none were sent). */
+  issueFields: boolean | null;
 }
+
+type OpResult = Omit<JournalEntry, "op" | "at">;
 
 class OpError extends Error {}
 
@@ -40,21 +47,27 @@ export async function apply(o: ApplyOptions): Promise<ApplyResult> {
   const log = o.log ?? (() => {});
   const now = o.now ?? (() => new Date().toISOString());
   const done = effectiveDone(journal, state);
-  const result: ApplyResult = { completed: 0, skipped: 0, failures: [], nativeStatus: config.statusMode === "native" ? true : config.statusMode === "fallback" ? false : null };
-  const htmlBase = `https://github.com/${config.owner}/${config.repo}/issues/`;
+  const result: ApplyResult = {
+    completed: 0,
+    skipped: 0,
+    failures: [],
+    nativeStatus: config.statusMode === "native" ? true : config.statusMode === "fallback" ? false : state.statusSupported,
+    issueFields: null,
+  };
   /** Issues that existed before this run; links between them may already be in place. */
   const preexisting = new Set(state.issues.keys());
 
+  const repoInfo = (name: string): RepoInfo => {
+    const r = state.repos.get(name);
+    if (!r) throw new OpError(`target repo ${state.owner}/${name} was not reconciled`);
+    return r;
+  };
   const issueOf = (uuid: string, what: string): GhIssue => {
     const i = state.issues.get(uuid);
     if (!i) throw new OpError(`${what} has not been migrated (an earlier op failed?)`);
     return i;
   };
-  const render = (template: string) =>
-    renderTemplate(template, (uuid) => {
-      const i = state.issues.get(uuid);
-      return i && { number: i.number, htmlUrl: i.htmlUrl || htmlBase + i.number };
-    });
+  const render = (template: string, here: string) => renderIn(state, template, here);
 
   /** Run a create; if the outcome is ambiguous (5xx / network), look for our marker before retrying. */
   async function createVerified<T>(create: () => Promise<T>, find: () => Promise<T | undefined>): Promise<T> {
@@ -70,30 +83,32 @@ export async function apply(o: ApplyOptions): Promise<ApplyResult> {
     }
   }
 
-  async function run(op: Op): Promise<Omit<JournalEntry, "op" | "at">> {
+  async function run(op: Op): Promise<OpResult> {
     switch (op.kind) {
       case "ensureLabel": {
-        if (state.labels.has(op.name.toLowerCase())) return { writes: 0 };
+        const repo = repoInfo(op.repo);
+        if (repo.labels.has(op.name.toLowerCase())) return { writes: 0 };
         try {
-          await writer.createLabel(op.name, op.color, op.description);
+          await writer.createLabel(op.repo, op.name, op.color, op.description);
         } catch (err) {
           if (errorStatus(err) !== 422) throw err; // 422 = already_exists (case-insensitive match)
         }
-        state.labels.add(op.name.toLowerCase());
+        repo.labels.add(op.name.toLowerCase());
         return { writes: 1 };
       }
 
       case "ensureMilestone": {
-        if (state.milestones.has(op.title)) return { writes: 0 };
+        const repo = repoInfo(op.repo);
+        if (repo.milestones.has(op.title)) return { writes: 0 };
         try {
-          const m = await writer.createMilestone({ title: op.title, description: op.description, due_on: op.dueOn ? new Date(op.dueOn).toISOString() : undefined, state: op.closed ? "closed" : "open" });
-          state.milestones.set(op.title, m.number);
+          const m = await writer.createMilestone(op.repo, { title: op.title, description: op.description, due_on: op.dueOn ? new Date(op.dueOn).toISOString() : undefined, state: op.closed ? "closed" : "open" });
+          repo.milestones.set(op.title, m.number);
           return { writes: 1, result: { number: m.number } };
         } catch (err) {
           if (errorStatus(err) !== 422) throw err;
-          const existing = (await reader.listMilestones()).find((m) => m.title === op.title);
+          const existing = (await reader.listMilestones(op.repo)).find((m) => m.title === op.title);
           if (!existing) throw err;
-          state.milestones.set(op.title, existing.number);
+          repo.milestones.set(op.title, existing.number);
           return { writes: 1, result: { number: existing.number } };
         }
       }
@@ -103,7 +118,8 @@ export async function apply(o: ApplyOptions): Promise<ApplyResult> {
         let paths = await reader.listRepoPaths(op.name);
         let writes = 0;
         if (!paths) {
-          await writer.createRepo(op.name, { private: state.repo.private, visibility: state.repo.visibility, org: state.repo.ownerType === "Organization" });
+          const main = repoInfo(config.repo).meta;
+          await writer.createRepo(op.name, { private: main.private, visibility: main.visibility, org: main.ownerType === "Organization" });
           writes = 1;
           paths = (await reader.listRepoPaths(op.name)) ?? new Set();
         }
@@ -125,29 +141,16 @@ export async function apply(o: ApplyOptions): Promise<ApplyResult> {
         return { writes: missing.length + 3 };
       }
 
-      case "ensureIssue": {
-        const existing = state.issues.get(op.linearId);
-        if (existing) return { writes: 0, result: { number: existing.number, id: existing.id } };
-        let milestone: number | undefined;
-        if (op.milestone) {
-          milestone = state.milestones.get(op.milestone);
-          if (milestone === undefined) throw new OpError(`milestone "${op.milestone}" does not exist`);
-        }
-        const issue = await createVerified(
-          () => writer.createIssue({ title: op.title, body: render(op.body), labels: op.labels, assignees: op.assignees, milestone }),
-          async () => (await reader.listRecentIssues(50)).find((i) => parseMarker(i.body) === op.linearId),
-        );
-        state.issues.set(op.linearId, issue);
-        return { writes: 1, result: { number: issue.number, id: issue.id } };
-      }
+      case "ensureIssue":
+        return ensureIssue(op);
 
       case "ensureComment": {
         const existing = state.comments.get(op.linearId);
         if (existing) return { writes: 0, result: { id: existing.id } };
         const issue = issueOf(op.issue, "parent issue");
         const c = await createVerified(
-          () => writer.createComment(issue.number, render(op.body)),
-          async () => (await reader.listIssueComments(issue.number)).find((c) => parseMarker(c.body) === op.linearId),
+          () => writer.createComment(issue.repo, issue.number, render(op.body, issue.repo)),
+          async () => (await reader.listIssueComments(issue.repo, issue.number)).find((c) => parseMarker(c.body) === op.linearId),
         );
         state.comments.set(op.linearId, c);
         return { writes: 1, result: { id: c.id } };
@@ -156,11 +159,12 @@ export async function apply(o: ApplyOptions): Promise<ApplyResult> {
       case "ensureSubIssue": {
         const parent = issueOf(op.parent, "parent issue");
         const child = issueOf(op.child, "sub-issue");
-        if (preexisting.has(op.parent) && preexisting.has(op.child) && (await reader.listSubIssueIds(parent.number)).includes(child.id)) return { writes: 0 };
+        const linked = async () => (await reader.listSubIssueIds(parent.repo, parent.number)).includes(child.id);
+        if (preexisting.has(op.parent) && preexisting.has(op.child) && (await linked())) return { writes: 0 };
         try {
-          await writer.addSubIssue(parent.number, child.id);
+          await writer.addSubIssue(parent.repo, parent.number, child.id);
         } catch (err) {
-          if (errorStatus(err) !== 422 || !(await reader.listSubIssueIds(parent.number)).includes(child.id)) throw err;
+          if (errorStatus(err) !== 422 || !(await linked())) throw err;
         }
         return { writes: 1 };
       }
@@ -168,29 +172,30 @@ export async function apply(o: ApplyOptions): Promise<ApplyResult> {
       case "ensureBlockedBy": {
         const issue = issueOf(op.issue, "blocked issue");
         const blocker = issueOf(op.blocker, "blocking issue");
-        if (preexisting.has(op.issue) && preexisting.has(op.blocker) && (await reader.listBlockedByIds(issue.number)).includes(blocker.id)) return { writes: 0 };
+        const linked = async () => (await reader.listBlockedByIds(issue.repo, issue.number)).includes(blocker.id);
+        if (preexisting.has(op.issue) && preexisting.has(op.blocker) && (await linked())) return { writes: 0 };
         try {
-          await writer.addBlockedBy(issue.number, blocker.id);
+          await writer.addBlockedBy(issue.repo, issue.number, blocker.id);
         } catch (err) {
-          if (errorStatus(err) !== 422 || !(await reader.listBlockedByIds(issue.number)).includes(blocker.id)) throw err;
+          if (errorStatus(err) !== 422 || !(await linked())) throw err;
         }
         return { writes: 1 };
       }
 
       case "ensureIssueBody": {
         const issue = issueOf(op.issue, "issue");
-        const body = render(op.body);
+        const body = render(op.body, issue.repo);
         if (sameBody(issue.body, body)) return { writes: 0 };
-        state.issues.set(op.issue, await writer.updateIssue(issue.number, { body }));
+        state.issues.set(op.issue, await writer.updateIssue(issue.repo, issue.number, { body }));
         return { writes: 1 };
       }
 
       case "ensureCommentBody": {
         const c = state.comments.get(op.comment);
         if (!c) throw new OpError("comment has not been migrated");
-        const body = render(op.body);
+        const body = render(op.body, c.repo);
         if (sameBody(c.body, body)) return { writes: 0 };
-        await writer.updateComment(c.id, body);
+        await writer.updateComment(c.repo, c.id, body);
         c.body = body;
         return { writes: 1 };
       }
@@ -200,35 +205,90 @@ export async function apply(o: ApplyOptions): Promise<ApplyResult> {
     }
   }
 
-  async function ensureState(op: Op & { kind: "ensureState" }): Promise<Omit<JournalEntry, "op" | "at">> {
-    const issue = issueOf(op.issue, "issue");
-    const t = op.target;
-    const dup = t.duplicateOf ? issueOf(t.duplicateOf, "duplicate target") : null;
-    const closing = t.state === "closed" ? { state: "closed" as const, state_reason: t.stateReason, ...(dup ? { duplicate_issue_id: dup.id } : {}) } : issue.state === "closed" ? { state: "open" as const } : {};
+  async function ensureIssue(op: Op & { kind: "ensureIssue" }): Promise<OpResult> {
+    const existing = state.issues.get(op.linearId);
+    if (existing) return { writes: 0, result: { number: existing.number, id: existing.id } };
+    const repo = repoInfo(op.repo);
+    let milestone: number | undefined;
+    if (op.milestone) {
+      milestone = repo.milestones.get(op.milestone);
+      if (milestone === undefined) throw new OpError(`milestone "${op.milestone}" does not exist in ${op.repo}`);
+    }
+    const sendFields = op.fields.length > 0 && result.issueFields !== false;
+    const base: NewIssue = { title: op.title, body: render(op.body, op.repo), labels: op.labels, assignees: op.assignees, milestone };
+    const withFields: NewIssue = sendFields
+      ? { ...base, issue_field_values: op.fields.map((f) => ({ field_id: f.fieldId, value: f.value })) }
+      : { ...base, labels: [...op.labels, ...op.fieldFallbackLabels] };
+    const create = (i: NewIssue) =>
+      createVerified(
+        () => writer.createIssue(op.repo, i),
+        async () => (await reader.listRecentIssues(op.repo, 50)).find((x) => parseMarker(x.body) === op.linearId),
+      );
 
-    if (result.nativeStatus !== false) {
-      try {
-        const updated = await writer.updateIssue(issue.number, { status: t.status, ...closing });
-        state.issues.set(op.issue, updated);
-        if (result.nativeStatus === null) log("Native issue status is supported by this repository.");
-        result.nativeStatus = true;
-        return { writes: 1 };
-      } catch (err) {
-        const s = errorStatus(err);
-        // Only auto-detect on the first attempt; once native status has worked, errors are real errors.
-        if (result.nativeStatus === true || (s !== 422 && s !== 400)) throw err;
-        result.nativeStatus = false;
-        log(`Native issue status rejected (${s}); falling back to open/closed + state_reason + label.`);
-      }
+    let issue: GhIssue;
+    let writes = 1;
+    try {
+      issue = await create(withFields);
+    } catch (err) {
+      // A rejected field value (e.g. an option that was renamed) shouldn't lose the issue.
+      if (!sendFields || errorStatus(err) !== 422) throw err;
+      log(`  ${op.identifier}: GitHub rejected the issue field values (${(err as Error).message}); using labels instead`);
+      issue = await create({ ...base, labels: [...op.labels, ...op.fieldFallbackLabels] });
+      writes++;
     }
 
-    const label = `status: ${t.linearStateName}`.slice(0, 50);
-    const wantLabel = t.state === "open";
-    const hasLabel = issue.labels.some((l) => l.toLowerCase() === label.toLowerCase());
-    if (issue.state === t.state && (t.state === "open" || issue.stateReason === t.stateReason) && (!wantLabel || hasLabel)) return { writes: 0 };
-    const patch = { ...closing, ...(wantLabel && !hasLabel ? { labels: [...issue.labels, label] } : {}) };
-    state.issues.set(op.issue, await writer.updateIssue(issue.number, patch));
-    return { writes: 1 };
+    if (sendFields) {
+      // GitHub silently drops field values where fields aren't enabled; check the response.
+      const stuck = issue.fieldIds !== undefined && op.fields.every((f) => issue.fieldIds!.includes(f.fieldId));
+      if (!stuck && result.issueFields !== true) {
+        if (result.issueFields === null) log("Issue fields were not saved by GitHub; using labels for priority/estimate instead.");
+        result.issueFields = false;
+        if (op.fieldFallbackLabels.length) {
+          issue = await writer.updateIssue(op.repo, issue.number, { labels: [...issue.labels, ...op.fieldFallbackLabels] });
+          writes++;
+        }
+      } else if (stuck) result.issueFields = true;
+    }
+    state.issues.set(op.linearId, issue);
+    return { writes, result: { number: issue.number, id: issue.id } };
+  }
+
+  async function ensureState(op: Op & { kind: "ensureState" }): Promise<OpResult> {
+    let issue = issueOf(op.issue, "issue");
+    const t = op.target;
+    if (stateSatisfied(issue, t, result.nativeStatus === true)) return { writes: 0 };
+    const dup = t.duplicateOf ? issueOf(t.duplicateOf, "duplicate target") : null;
+    const closing =
+      t.state === "closed"
+        ? { state: "closed" as const, state_reason: t.stateReason, ...(dup ? { duplicate_issue_id: dup.id } : {}) }
+        : issue.state === "closed"
+          ? { state: "open" as const }
+          : {};
+    let writes = 0;
+
+    if (result.nativeStatus !== false) {
+      issue = await writer.updateIssue(issue.repo, issue.number, { status: t.status, ...closing });
+      state.issues.set(op.issue, issue);
+      writes++;
+      // GitHub ignores `status` (no error) where statuses aren't available, so check what came back.
+      if (issue.status === t.status) {
+        if (result.nativeStatus === null) log("Native issue status is available; using it.");
+        result.nativeStatus = true;
+        state.statusSupported = true;
+        return { writes };
+      }
+      if (config.statusMode === "native") throw new OpError(`GitHub ignored status "${t.status}": issue statuses aren't available in ${state.owner}/${issue.repo}`);
+      if (result.nativeStatus === true) throw new OpError(`GitHub returned status "${issue.status}" after setting "${t.status}"`);
+      log("Native issue status isn't available here (GitHub ignored it); using open/closed + state_reason + a status label.");
+      result.nativeStatus = false;
+    }
+
+    if (stateSatisfied(issue, t, false)) return { writes };
+    const label = statusLabel(t);
+    const needsLabel = t.state === "open" && !issue.labels.some((l) => l.toLowerCase() === label.toLowerCase());
+    const patch = { ...(issue.state !== t.state || (t.state === "closed" && issue.stateReason !== t.stateReason) ? closing : {}), ...(needsLabel ? { labels: [...issue.labels, label] } : {}) };
+    state.issues.set(op.issue, await writer.updateIssue(issue.repo, issue.number, patch));
+    return { writes: writes + 1 };
   }
 
   const total = plan.ops.length;
@@ -255,11 +315,11 @@ export async function apply(o: ApplyOptions): Promise<ApplyResult> {
 function describe(op: Op): string {
   switch (op.kind) {
     case "ensureIssue":
-      return `issue ${op.identifier}: ${op.title}`;
+      return `issue ${op.identifier} → ${op.repo}: ${op.title}`;
     case "ensureLabel":
-      return `label ${op.name}`;
+      return `label ${op.name} (${op.repo})`;
     case "ensureMilestone":
-      return `milestone ${op.title}`;
+      return `milestone ${op.title} (${op.repo})`;
     case "ensureFiles":
       return `${op.files.length} attachment(s)`;
     default:
@@ -271,7 +331,7 @@ function describe(op: Op): string {
  * Journal entries whose GitHub object no longer exists (someone deleted the
  * issue) shouldn't count as done; reconcile is the source of truth.
  */
-export function effectiveDone(journal: Journal, state: RepoState): Set<string> {
+export function effectiveDone(journal: Journal, state: MigrationState): Set<string> {
   const done = new Set<string>();
   for (const e of journal.entries()) {
     const [kind, uuid] = e.op.split(":");

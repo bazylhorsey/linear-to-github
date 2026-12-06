@@ -1,8 +1,15 @@
 {
   "owner": "my-org",
   "repo": "my-repo",
+  "teamRepos": {
+    "OPS": "my-ops-repo"
+  },
   "milestoneSource": "project",
   "statusMode": "auto",
+  "issueFields": {
+    "enabled": true,
+    "names": { "priority": "Priority", "effort": "Effort", "startDate": "Start date", "targetDate": "Target date" }
+  },
   "attachments": "repo",
   "mentions": "plain",
   "titlePrefix": false,

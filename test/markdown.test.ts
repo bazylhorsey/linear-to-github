@@ -8,7 +8,7 @@ const ctx: TransformContext = {
   uploadUrls: new Map([["https://uploads.linear.app/x/y/a.png", "https://github.com/acme/app-attachments/blob/HEAD/h/a.png?raw=true"]]),
   mentions: new Map([["ann", "Ann Lee"], ["ann.b", "Ann B"]]),
 };
-const lookup = (u: string) => (u === A ? { number: 42, htmlUrl: "https://github.com/acme/app/issues/42" } : undefined);
+const lookup = (u: string) => (u === A ? { ref: "#42", htmlUrl: "https://github.com/acme/app/issues/42" } : undefined);
 
 describe("markdown", () => {
   it("round-trips markers", () => {
@@ -25,5 +25,16 @@ describe("markdown", () => {
   it("leaves code, unknown teams, and glued identifiers alone", () => {
     const md = "`ENG-1` and\n```\nENG-1\n```\nFOO-1 xENG-1 ENG-1x path/ENG-1 ENG-99";
     expect(transformMarkdown(md, ctx)).toBe(md);
+  });
+});
+
+describe("token helpers", () => {
+  it("are stateless across calls (regression: shared global regex lastIndex)", async () => {
+    const { hasTokens, tokenTargets, refToken } = await import("../src/plan/markdown");
+    const t = `x ${refToken(A, "ENG-1")} y`;
+    for (let i = 0; i < 3; i++) {
+      expect(hasTokens(t)).toBe(true);
+      expect(tokenTargets(t)).toEqual([A]);
+    }
   });
 });

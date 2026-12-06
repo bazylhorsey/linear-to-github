@@ -34,7 +34,7 @@ describe("GitHub rate limits", () => {
           : HttpResponse.json({ name: "x" }, { status: 201 }),
       ),
     );
-    const done = new OctokitWriter(gh(), "acme", "app", budget()).createLabel("x", "ffffff", "");
+    const done = new OctokitWriter(gh(), "acme", budget()).createLabel("app", "x", "ffffff", "");
     await vi.advanceTimersByTimeAsync(29_000);
     expect(calls).toBe(1);
     await vi.advanceTimersByTimeAsync(2_000);
@@ -52,7 +52,7 @@ describe("GitHub rate limits", () => {
           : HttpResponse.json(issue(7, "b")),
       ),
     );
-    const done = new OctokitWriter(gh(), "acme", "app", budget()).updateIssue(7, { body: "b" });
+    const done = new OctokitWriter(gh(), "acme", budget()).updateIssue("app", 7, { body: "b" });
     await vi.advanceTimersByTimeAsync(100_000);
     expect(calls).toBe(1);
     await vi.advanceTimersByTimeAsync(30_000);

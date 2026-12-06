@@ -33,10 +33,11 @@ export interface PlannedFile {
 export type Op =
   | { kind: "ensureAttachmentRepo"; id: "attachments:repo"; name: string }
   | { kind: "ensureFiles"; id: `files:${number}`; files: PlannedFile[] }
-  | { kind: "ensureLabel"; id: `label:${string}`; name: string; color: string; description: string }
+  | { kind: "ensureLabel"; id: `label:${string}`; repo: string; name: string; color: string; description: string }
   | {
       kind: "ensureMilestone";
       id: `milestone:${string}`;
+      repo: string;
       title: string;
       description: string;
       dueOn: string | null;
@@ -45,6 +46,7 @@ export type Op =
   | {
       kind: "ensureIssue";
       id: `issue:${string}`;
+      repo: string;
       linearId: string;
       identifier: string;
       title: string;
@@ -53,6 +55,10 @@ export type Op =
       labels: string[];
       assignees: string[];
       milestone: string | null;
+      /** Org issue field values (priority, effort, dates). */
+      fields: { fieldId: number; name: string; value: string | number }[];
+      /** Labels to add instead if GitHub drops the field values. */
+      fieldFallbackLabels: string[];
     }
   | { kind: "ensureComment"; id: `comment:${string}`; linearId: string; issue: string; body: string }
   | { kind: "ensureSubIssue"; id: `subissue:${string}`; parent: string; child: string }
@@ -83,7 +89,8 @@ export interface PlanWarning {
     | "status-detection"
     | "missing-file"
     | "label-truncated"
-    | "attachments-access";
+    | "attachments-access"
+    | "issue-fields";
   message: string;
   linear?: string;
 }
@@ -91,7 +98,7 @@ export interface PlanWarning {
 export interface Plan {
   version: 1;
   createdAt: string;
-  target: { owner: string; repo: string };
+  target: { owner: string; repo: string; repos: string[] };
   ops: Op[];
   warnings: PlanWarning[];
   counts: Record<string, number>;

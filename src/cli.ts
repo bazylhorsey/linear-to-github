@@ -3,11 +3,11 @@ import { join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
 import { apply, effectiveDone } from "./apply";
-import { defaultConfig, type Config } from "./config";
+import { defaultConfig, repoForTeam, targetRepos, type Config } from "./config";
 import { createGitHub } from "./github/client";
 import { OctokitReader } from "./github/reader";
 import { reconcile } from "./github/reconcile";
-import type { GitHubReader, RepoState } from "./github/types";
+import type { GitHubReader, MigrationState } from "./github/types";
 import { OctokitWriter } from "./github/writer";
 import { WriteBudget } from "./github/write-budget";
 import { LinearClient } from "./linear/client";
@@ -33,6 +33,7 @@ Options:
   --config <file>           JSON config (userMap, milestoneSource, ...; see README)
   --dir <path>              Working directory for snapshot, journal and reports (default: .l2g)
   --team <KEY>              Only migrate this Linear team (repeatable)
+  --team-repo <KEY=repo>    Send a team's issues to another repo under the same owner (repeatable)
   --milestones <source>     project | cycle | none (default: project; the other becomes labels)
   --status <mode>           auto | native | fallback (default: auto)
   --attachments <mode>      repo | none (default: repo → <repo>-attachments)
@@ -40,6 +41,7 @@ Options:
   --title-prefix            Prefix titles with the Linear identifier
   --refresh                 Re-extract from Linear even if a snapshot exists
   -y, --yes                 Don't ask for confirmation before apply
+  --detailed-exitcode       plan: exit 2 if there are changes to apply, 0 if none
   -h, --help                Show this help
   -v, --version             Show the version
 
@@ -65,6 +67,8 @@ async function main(argv: string[]) {
       config: { type: "string" },
       dir: { type: "string", default: ".l2g" },
       team: { type: "string", multiple: true },
+      "team-repo": { type: "string", multiple: true },
+      "detailed-exitcode": { type: "boolean" },
       milestones: { type: "string" },
       status: { type: "string" },
       attachments: { type: "string" },
@@ -104,12 +108,15 @@ async function main(argv: string[]) {
   const workDir = join(dir, `${config.owner}__${config.repo}`);
   mkdirSync(workDir, { recursive: true });
   const gh = createGitHub({ token: env("GITHUB_TOKEN"), log });
-  const reader: GitHubReader = new OctokitReader(gh, config.owner, config.repo);
+  const reader: GitHubReader = new OctokitReader(gh, config.owner);
   const snapshot = await getSnapshot(config.teams);
 
-  log(`Reconciling with ${config.owner}/${config.repo}…`);
-  const state = await reconcile(reader, { owner: config.owner, repo: config.repo, attachmentsRepo: config.attachments === "repo" ? config.attachmentsRepo : null });
+  const repos = targetRepos(config);
+  log(`Reconciling with ${repos.map((r) => `${config.owner}/${r}`).join(", ")}…`);
+  const state = await reconcile(reader, { repos, attachmentsRepo: config.attachments === "repo" ? config.attachmentsRepo : null, issueFields: config.issueFields.enabled });
   log(`  found ${state.issues.size} migrated issues and ${state.comments.size} comments`);
+  log(`  native issue status: ${state.statusSupported ? "available" : "not seen on existing issues (checked on first write)"}`);
+  log(`  org issue fields: ${state.issueFields ? state.issueFields.map((f) => f.name).join(", ") || "none" : "not available"}`);
   if (state.duplicateMarkers.length) log(`  warning: ${state.duplicateMarkers.length} Linear issues appear more than once in the repo; the oldest copy is used`);
 
   if (command === "report") {
@@ -125,7 +132,10 @@ async function main(argv: string[]) {
     log("");
     log(planSummary(p));
     log(`\nPlan saved to ${join(workDir, "plan.json")}`);
-    if (command === "plan" || p.ops.length === 0) return;
+    if (command === "plan" || p.ops.length === 0) {
+      if (values["detailed-exitcode"] && p.ops.length > 0) process.exitCode = 2;
+      return;
+    }
 
     if (!values.yes && !(await confirm(`\nApply this plan to ${config.owner}/${config.repo}?`))) return log("Aborted.");
     await runApply(p, config, state, reader, journal, workDir, snapshot, gh, log);
@@ -134,10 +144,10 @@ async function main(argv: string[]) {
   }
 }
 
-async function runApply(p: Plan, config: Config, state: RepoState, reader: GitHubReader, journal: ReturnType<typeof openJournal>, workDir: string, snapshot: Snapshot, gh: ReturnType<typeof createGitHub>, log: (l: string) => void) {
+async function runApply(p: Plan, config: Config, state: MigrationState, reader: GitHubReader, journal: ReturnType<typeof openJournal>, workDir: string, snapshot: Snapshot, gh: ReturnType<typeof createGitHub>, log: (l: string) => void) {
   const history = journal.entries().flatMap((e) => Array<number>(e.writes).fill(Date.parse(e.at)));
   const budget = new WriteBudget(config.writeBudget, undefined, history);
-  const writer = new OctokitWriter(gh, config.owner, config.repo, budget);
+  const writer = new OctokitWriter(gh, config.owner, budget);
   process.once("SIGINT", () => {
     // Safe at any point: a write GitHub accepted but the journal missed is found again by its marker.
     log("\nInterrupted. Progress is journaled; re-run `apply` to resume.");
@@ -147,6 +157,7 @@ async function runApply(p: Plan, config: Config, state: RepoState, reader: GitHu
   writeFileSync(join(workDir, "failures.json"), JSON.stringify(result.failures, null, 2));
   log(`\nDone: ${result.completed} ops completed, ${result.skipped} already done, ${result.failures.length} failed.`);
   if (result.nativeStatus === false) log("Native issue status was not available; used open/closed + state_reason + status labels.");
+  if (result.issueFields === false) log("Org issue fields were not saved by GitHub; used priority/estimate labels instead.");
   writeReport(workDir, snapshot, state);
   if (result.failures.length) {
     log(`Failures (also in ${join(workDir, "failures.json")}):`);
@@ -156,7 +167,7 @@ async function runApply(p: Plan, config: Config, state: RepoState, reader: GitHu
   }
 }
 
-function writeReport(workDir: string, snapshot: Snapshot, state: RepoState) {
+function writeReport(workDir: string, snapshot: Snapshot, state: MigrationState) {
   const path = join(workDir, "mapping.csv");
   writeFileSync(path, mappingCsv(snapshot, state));
   console.log(`Mapping of ${state.issues.size} issues written to ${path}`);
@@ -167,15 +178,25 @@ function writeReport(workDir: string, snapshot: Snapshot, state: RepoState) {
   }
 }
 
-async function checkAssignees(reader: GitHubReader, config: Config, snapshot: Snapshot): Promise<Set<string>> {
-  const logins = new Set<string>();
-  const assigned = new Set(snapshot.issues.map((i) => i.assigneeId));
-  for (const u of snapshot.users) {
-    if (!assigned.has(u.id)) continue;
-    const login = (u.email ? config.userMap[u.email] : undefined) ?? config.userMap[u.id] ?? config.userMap[u.displayName];
-    if (login && (await reader.isAssignable(login))) logins.add(login.toLowerCase());
+/** Per target repo, which mapped GitHub logins can be assigned there. */
+async function checkAssignees(reader: GitHubReader, config: Config, snapshot: Snapshot): Promise<Map<string, Set<string>>> {
+  const users = new Map(snapshot.users.map((u) => [u.id, u]));
+  const wanted = new Map<string, Set<string>>(); // repo → logins
+  for (const i of snapshot.issues) {
+    const u = i.assigneeId ? users.get(i.assigneeId) : undefined;
+    const login = u && ((u.email ? config.userMap[u.email] : undefined) ?? config.userMap[u.id] ?? config.userMap[u.displayName]);
+    if (!login) continue;
+    const repo = repoForTeam(config, i.teamKey);
+    if (!wanted.has(repo)) wanted.set(repo, new Set());
+    wanted.get(repo)!.add(login);
   }
-  return logins;
+  const ok = new Map<string, Set<string>>();
+  for (const [repo, logins] of wanted) {
+    const set = new Set<string>();
+    for (const login of logins) if (await reader.isAssignable(repo, login)) set.add(login.toLowerCase());
+    ok.set(repo, set);
+  }
+  return ok;
 }
 
 function loadConfig(values: Record<string, unknown>): Config {
@@ -184,7 +205,15 @@ function loadConfig(values: Record<string, unknown>): Config {
   const target = (values.repo as string | undefined) ?? (fromFile.owner && fromFile.repo ? `${fromFile.owner}/${fromFile.repo}` : fromFile.repo);
   const m = target && /^([\w.-]+)\/([\w.-]+)$/.exec(target);
   if (!m) fail("--repo owner/name is required (or set owner and repo in the config file)");
-  const config: Config = { ...defaultConfig(m[1]!, m[2]!), ...fromFile, owner: m[1]!, repo: m[2]! };
+  const defaults = defaultConfig(m[1]!, m[2]!);
+  const config: Config = {
+    ...defaults,
+    ...fromFile,
+    owner: m[1]!,
+    repo: m[2]!,
+    teamRepos: { ...(fromFile.teamRepos ?? {}) },
+    issueFields: { ...defaults.issueFields, ...fromFile.issueFields, names: { ...defaults.issueFields.names, ...fromFile.issueFields?.names } },
+  };
   if (!fromFile.attachmentsRepo) config.attachmentsRepo = `${config.repo}-attachments`;
   const pick = <K extends keyof Config>(key: K, flag: string, allowed: readonly string[]) => {
     const v = values[flag] as string | undefined;
@@ -198,6 +227,14 @@ function loadConfig(values: Record<string, unknown>): Config {
   pick("mentions", "mentions", ["plain", "at"]);
   if (values["title-prefix"]) config.titlePrefix = true;
   if (values.team) config.teams = values.team as string[];
+  for (const pair of (values["team-repo"] as string[] | undefined) ?? []) {
+    const tm = /^([A-Za-z0-9_]+)=([\w.-]+)$/.exec(pair);
+    if (!tm) fail(`--team-repo must look like ENG=my-repo (got "${pair}")`);
+    config.teamRepos[tm[1]!] = tm[2]!;
+  }
+  for (const r of Object.values(config.teamRepos)) {
+    if (r.includes("/")) fail(`teamRepos values are repo names under ${config.owner}, not owner/name ("${r}"): sub-issues and dependencies require one owner`);
+  }
   return config;
 }
 

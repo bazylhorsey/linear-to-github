@@ -56,7 +56,7 @@ export const ISSUES = /* GraphQL */ `
     issues(first: ${ISSUE_PAGE}, after: $after, includeArchived: true, filter: $filter, orderBy: createdAt) {
       nodes {
         id identifier number title description url
-        createdAt completedAt canceledAt archivedAt
+        createdAt startedAt completedAt canceledAt archivedAt
         priority estimate dueDate
         team { key }
         state { name type }

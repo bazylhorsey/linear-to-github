@@ -1,0 +1,84 @@
+name: Canary
+
+# Nightly end-to-end run against real Linear and GitHub, because issue statuses
+# and issue fields are in preview and can shift under us.
+#
+# Setup (skipped until L2G_CANARY_ORG is set):
+#   vars.L2G_CANARY_ORG            sandbox GitHub org (repos are created and deleted here)
+#   vars.L2G_CANARY_LINEAR_TEAM    key of a small Linear team to migrate, e.g. CAN
+#   secrets.L2G_CANARY_GITHUB_TOKEN  token for the sandbox org: create/delete repos,
+#                                    issues, contents (classic: repo + delete_repo)
+#   secrets.L2G_CANARY_LINEAR_API_KEY  Linear API key with read access to that team
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: canary
+  cancel-in-progress: false
+
+jobs:
+  canary:
+    if: vars.L2G_CANARY_ORG != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      GITHUB_TOKEN: ${{ secrets.L2G_CANARY_GITHUB_TOKEN }}
+      GH_TOKEN: ${{ secrets.L2G_CANARY_GITHUB_TOKEN }}
+      LINEAR_API_KEY: ${{ secrets.L2G_CANARY_LINEAR_API_KEY }}
+      ORG: ${{ vars.L2G_CANARY_ORG }}
+      TEAM: ${{ vars.L2G_CANARY_LINEAR_TEAM }}
+      REPO: l2g-canary-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+
+      - name: Create a throwaway target repo
+        run: gh repo create "$ORG/$REPO" --private --description "linear-to-github canary (auto-deleted)"
+
+      - name: Extract and plan
+        run: |
+          node dist/cli.js extract ${TEAM:+--team "$TEAM"}
+          node dist/cli.js plan --repo "$ORG/$REPO" ${TEAM:+--team "$TEAM"} | tee plan.txt
+
+      - name: Apply
+        run: node dist/cli.js apply --yes --repo "$ORG/$REPO" ${TEAM:+--team "$TEAM"} | tee apply.txt
+
+      - name: Re-plan is empty (journal)
+        run: node dist/cli.js plan --detailed-exitcode --repo "$ORG/$REPO" ${TEAM:+--team "$TEAM"}
+
+      # apply exits non-zero if any op fails (and GitHub runs bash with pipefail)
+      - name: Re-apply without the journal (markers only) changes nothing
+        run: |
+          mv ".l2g/${ORG}__${REPO}/journal.jsonl" journal.first.jsonl
+          node dist/cli.js apply --yes --repo "$ORG/$REPO" ${TEAM:+--team "$TEAM"} | tee reapply.txt
+          node dist/cli.js plan --detailed-exitcode --repo "$ORG/$REPO" ${TEAM:+--team "$TEAM"}
+
+      - name: Upload plan, journal and report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: canary-${{ github.run_id }}
+          path: |
+            *.txt
+            journal.first.jsonl
+            .l2g/*/plan.json
+            .l2g/*/journal.jsonl
+            .l2g/*/failures.json
+            .l2g/*/mapping.csv
+
+      - name: Delete throwaway repos
+        if: always()
+        run: |
+          gh repo delete "$ORG/$REPO" --yes || true
+          gh repo delete "$ORG/$REPO-attachments" --yes || true

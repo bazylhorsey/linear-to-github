@@ -71,6 +71,7 @@ export async function extract(o: ExtractOptions): Promise<Snapshot> {
       description: n.description ?? null,
       url: n.url,
       createdAt: n.createdAt,
+      startedAt: n.startedAt ?? null,
       completedAt: n.completedAt ?? null,
       canceledAt: n.canceledAt ?? null,
       archivedAt: n.archivedAt ?? null,
