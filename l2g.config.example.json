@@ -1,0 +1,14 @@
+{
+  "owner": "my-org",
+  "repo": "my-repo",
+  "milestoneSource": "project",
+  "statusMode": "auto",
+  "attachments": "repo",
+  "mentions": "plain",
+  "titlePrefix": false,
+  "teams": [],
+  "userMap": {
+    "alice@example.com": "alice-gh",
+    "bob@example.com": "bobsmith"
+  }
+}

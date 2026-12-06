@@ -1,0 +1,320 @@
+import type { Config } from "../config";
+import type { RepoState } from "../github/types";
+import type { LinearIssue, LinearUser, Snapshot } from "../snapshot";
+import {
+  findUploadUrls,
+  hasTokens,
+  marker,
+  MAX_BODY,
+  refToken,
+  transformMarkdown,
+  type TransformContext,
+} from "./markdown";
+import { writesFor, type NativeStatus, type Op, type Plan, type PlanWarning, type PlannedFile, type TargetState } from "./ops";
+
+/** GitHub refuses files over 100 MB in a repository. */
+export const MAX_FILE_BYTES = 100 * 1024 * 1024;
+const FILES_PER_COMMIT = 25;
+const BYTES_PER_COMMIT = 40 * 1024 * 1024;
+
+export interface PlanInput {
+  snapshot: Snapshot;
+  config: Config;
+  /** Reconciled target repo; null means "assume empty" (offline planning). */
+  state: RepoState | null;
+  /** Op ids the journal already records as done. */
+  done: ReadonlySet<string>;
+  /** GitHub logins that can be assigned in the target repo; null = not checked. */
+  assignable: ReadonlySet<string> | null;
+  now: string;
+}
+
+const PRIORITY: Record<number, string> = { 1: "urgent", 2: "high", 3: "medium", 4: "low" };
+const PRIORITY_COLOR: Record<number, string> = { 1: "b60205", 2: "d93f0b", 3: "fbca04", 4: "c5def5" };
+
+/** Pure: same input, same plan. */
+export function plan(input: PlanInput): Plan {
+  const { snapshot, config, state, done } = input;
+  const warnings: PlanWarning[] = [];
+  const ops: Op[] = [];
+  const push = (op: Op) => {
+    if (!done.has(op.id)) ops.push(op);
+  };
+
+  const teams = new Set(config.teams);
+  const issues = snapshot.issues
+    .filter((i) => teams.size === 0 || teams.has(i.teamKey))
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.identifier.localeCompare(b.identifier));
+  const included = new Map(issues.map((i) => [i.id, i]));
+  const byIdentifier = new Map(issues.map((i) => [i.identifier, i]));
+
+  // ── Users ──────────────────────────────────────────────────────────────────
+  const users = new Map(snapshot.users.map((u) => [u.id, u]));
+  const loginFor = (u: LinearUser): string | undefined =>
+    (u.email ? config.userMap[u.email] : undefined) ?? config.userMap[u.id] ?? config.userMap[u.displayName];
+  const nameOf = (id: string | null) => (id ? users.get(id)?.name ?? "Unknown user" : "Unknown user");
+  const warnedUsers = new Set<string>();
+
+  // ── Labels ─────────────────────────────────────────────────────────────────
+  const labelOps = new Map<string, Op & { kind: "ensureLabel" }>();
+  const wantLabel = (rawName: string, color: string, description = ""): string => {
+    let name = rawName.trim();
+    if (name.length > 50) {
+      warnings.push({ code: "label-truncated", message: `Label "${name}" truncated to 50 characters` });
+      name = name.slice(0, 50);
+    }
+    const key = name.toLowerCase();
+    if (!labelOps.has(key) && !state?.labels.has(key)) {
+      labelOps.set(key, { kind: "ensureLabel", id: `label:${key}`, name, color: color.replace(/^#/, "").toLowerCase(), description: description.slice(0, 100) });
+    }
+    return name;
+  };
+  const linearLabels = new Map(snapshot.labels.map((l) => [l.id, l]));
+  const labelName = (id: string): string | null => {
+    const l = linearLabels.get(id);
+    if (!l) return null;
+    return wantLabel(l.parentName ? `${l.parentName}/${l.name}` : l.name, l.color, l.description ?? "");
+  };
+
+  // ── Milestones (one per issue: projects OR cycles; the other becomes labels) ──
+  const milestoneOps = new Map<string, Op & { kind: "ensureMilestone" }>();
+  const projects = new Map(snapshot.projects.map((p) => [p.name, p]));
+  const cycles = new Map(snapshot.cycles.map((c) => [`${c.teamKey}:${c.number}`, c]));
+  const cycleTitle = (i: LinearIssue) => `${i.teamKey} Cycle ${i.cycle!.number}${i.cycle!.name ? `: ${i.cycle!.name}` : ""}`;
+  const wantMilestone = (title: string, description: string, dueOn: string | null, closed: boolean) => {
+    if (!milestoneOps.has(title) && !state?.milestones.has(title)) {
+      milestoneOps.set(title, { kind: "ensureMilestone", id: `milestone:${title}`, title, description, dueOn, closed });
+    }
+    return title;
+  };
+  const milestoneFor = (i: LinearIssue): string | null => {
+    if (config.milestoneSource === "project" && i.projectName) {
+      const p = projects.get(i.projectName);
+      return wantMilestone(i.projectName, p?.description ?? "", p?.targetDate ?? null, p?.state === "completed" || p?.state === "canceled");
+    }
+    if (config.milestoneSource === "cycle" && i.cycle) {
+      const c = cycles.get(`${i.teamKey}:${i.cycle.number}`);
+      return wantMilestone(cycleTitle(i), "", c?.endsAt ?? null, !!c?.endsAt && c.endsAt < snapshot.extractedAt);
+    }
+    return null;
+  };
+
+  // ── Attachments ────────────────────────────────────────────────────────────
+  const files = new Map(snapshot.files.map((f) => [f.url, f]));
+  const uploadUrls = new Map<string, string>();
+  const neededFiles = new Map<string, PlannedFile>(); // by path
+  const referenced = issues.flatMap((i) => [i.description, ...i.comments.map((c) => c.body)].flatMap(findUploadUrls));
+  for (const url of new Set(referenced)) {
+    const f = files.get(url);
+    if (!f) {
+      warnings.push({ code: "missing-file", message: `Attachment was not downloaded, link left pointing at Linear: ${url}` });
+      continue;
+    }
+    if (config.attachments === "none") continue;
+    if (f.size > MAX_FILE_BYTES) {
+      warnings.push({ code: "oversized-file", message: `${f.filename} is ${(f.size / 1e6).toFixed(1)} MB, over GitHub's 100 MB limit; link left pointing at Linear` });
+      continue;
+    }
+    const path = `${f.sha256}/${safeFilename(f.filename)}`;
+    uploadUrls.set(url, `https://github.com/${config.owner}/${config.attachmentsRepo}/blob/HEAD/${path.split("/").map(encodeURIComponent).join("/")}?raw=true`);
+    if (!state?.attachmentPaths?.has(path)) neededFiles.set(path, { sha256: f.sha256, path, size: f.size });
+  }
+  const attachmentOps: Op[] = [];
+  if (uploadUrls.size > 0 && !state?.attachmentPaths) {
+    attachmentOps.push({ kind: "ensureAttachmentRepo", id: "attachments:repo", name: config.attachmentsRepo });
+    warnings.push({
+      code: "attachments-access",
+      message: `Will create ${config.owner}/${config.attachmentsRepo} with the same visibility as ${config.repo}. Collaborator/team access is not copied; grant it to match the main repo.`,
+    });
+  }
+  let batch: PlannedFile[] = [];
+  let batchBytes = 0;
+  const flush = () => {
+    if (batch.length) attachmentOps.push({ kind: "ensureFiles", id: `files:${attachmentOps.filter((o) => o.kind === "ensureFiles").length}`, files: batch });
+    batch = [];
+    batchBytes = 0;
+  };
+  for (const f of [...neededFiles.values()].sort((a, b) => a.path.localeCompare(b.path))) {
+    if (batch.length >= FILES_PER_COMMIT || (batch.length > 0 && batchBytes + f.size > BYTES_PER_COMMIT)) flush();
+    batch.push(f);
+    batchBytes += f.size;
+  }
+  flush();
+
+  // ── Markdown context ───────────────────────────────────────────────────────
+  const mentions = new Map<string, string>();
+  for (const u of snapshot.users) {
+    const login = loginFor(u);
+    mentions.set(u.displayName, config.mentions === "at" && login ? `@${login}` : u.name);
+  }
+  const ctx: TransformContext = {
+    issuesByIdentifier: new Map(issues.map((i) => [i.identifier, { uuid: i.id, url: i.url }])),
+    teamKeys: new Set(issues.map((i) => i.teamKey)),
+    uploadUrls,
+    mentions,
+  };
+  const fit = (body: string, linear: string): string => {
+    // Leave headroom: tokens render to "#123"/URLs, which can be longer than the token.
+    const limit = MAX_BODY - 2_000;
+    if (body.length <= limit) return body;
+    warnings.push({ code: "body-truncated", linear, message: `${linear}: body is ${body.length} characters; truncated to fit GitHub's 65,536 limit` });
+    return `${body.slice(0, limit)}\n\n_…truncated during migration; see the original in Linear._`;
+  };
+
+  // ── Issues and comments ────────────────────────────────────────────────────
+  const issueOps: Op[] = [];
+  const bodyOps: Op[] = [];
+  for (const issue of issues) {
+    const labels: string[] = [];
+    for (const id of issue.labelIds) {
+      const n = labelName(id);
+      if (n) labels.push(n);
+    }
+    if (PRIORITY[issue.priority]) labels.push(wantLabel(`priority: ${PRIORITY[issue.priority]}`, PRIORITY_COLOR[issue.priority]!));
+    if (issue.estimate != null) labels.push(wantLabel(`estimate: ${issue.estimate}`, "ededed"));
+    if (config.milestoneSource !== "project" && issue.projectName) labels.push(wantLabel(`project: ${issue.projectName}`, "5319e7"));
+    if (config.milestoneSource !== "cycle" && issue.cycle) labels.push(wantLabel(`cycle: ${issue.teamKey} ${issue.cycle.number}`, "0e8a16"));
+
+    const assignees: string[] = [];
+    if (issue.assigneeId) {
+      const u = users.get(issue.assigneeId);
+      const login = u && loginFor(u);
+      if (!login) {
+        if (!warnedUsers.has(issue.assigneeId)) {
+          warnedUsers.add(issue.assigneeId);
+          warnings.push({ code: "unmapped-user", message: `Linear user "${u?.name ?? issue.assigneeId}" (${u?.email ?? "no email"}) has no GitHub login in userMap; their issues will be unassigned` });
+        }
+      } else if (input.assignable && !input.assignable.has(login.toLowerCase())) {
+        if (!warnedUsers.has(issue.assigneeId)) {
+          warnedUsers.add(issue.assigneeId);
+          warnings.push({ code: "unassignable-user", message: `GitHub user "${login}" can't be assigned in ${config.owner}/${config.repo}; their issues will be unassigned` });
+        }
+      } else assignees.push(login);
+    }
+
+    const footer = [`Migrated from Linear [${issue.identifier}](${issue.url})`, `opened by ${nameOf(issue.creatorId)} on ${issue.createdAt.slice(0, 10)}`];
+    if (issue.dueDate) footer.push(`due ${issue.dueDate}`);
+    const related = issue.relations
+      .filter((r) => r.type === "related")
+      .map((r) => byIdentifier.get(r.relatedIssueId))
+      .filter((r): r is LinearIssue => !!r)
+      .map((r) => refToken(r.id, r.identifier));
+    if (related.length) footer.push(`related: ${related.join(", ")}`);
+
+    const description = issue.description ? transformMarkdown(issue.description, ctx) : "";
+    const body = fit([description, "---", `<sub>${footer.join(" · ")}</sub>`].filter(Boolean).join("\n\n"), issue.identifier) + `\n\n${marker(issue.id)}`;
+    const title = (config.titlePrefix ? `[${issue.identifier}] ${issue.title}` : issue.title).slice(0, 256);
+
+    if (!state?.issues.has(issue.id)) {
+      issueOps.push({ kind: "ensureIssue", id: `issue:${issue.id}`, linearId: issue.id, identifier: issue.identifier, title, body, labels: [...new Set(labels)], assignees, milestone: milestoneFor(issue) });
+    } else {
+      milestoneFor(issue); // keep milestone set stable across re-plans
+    }
+    if (hasTokens(body)) bodyOps.push({ kind: "ensureIssueBody", id: `body:${issue.id}`, issue: issue.id, body });
+
+    const comments = [...issue.comments].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    for (const c of comments) {
+      const author = c.userId ? nameOf(c.userId) : c.externalAuthor ?? "Linear integration";
+      const head = `<sub>${author} commented on Linear on ${c.createdAt.slice(0, 10)}${c.parentId ? " (thread reply)" : ""}</sub>`;
+      const cbody = fit(`${head}\n\n${transformMarkdown(c.body, ctx)}`, `${issue.identifier} comment`) + `\n\n${marker(c.id)}`;
+      if (!state?.comments.has(c.id)) issueOps.push({ kind: "ensureComment", id: `comment:${c.id}`, linearId: c.id, issue: issue.id, body: cbody });
+      if (hasTokens(cbody)) bodyOps.push({ kind: "ensureCommentBody", id: `commentbody:${c.id}`, comment: c.id, body: cbody });
+    }
+  }
+
+  // ── Relationships ──────────────────────────────────────────────────────────
+  const linkOps: Op[] = [];
+  for (const issue of issues) {
+    if (issue.parentId && included.has(issue.parentId)) {
+      linkOps.push({ kind: "ensureSubIssue", id: `subissue:${issue.id}`, parent: issue.parentId, child: issue.id });
+    }
+    for (const r of issue.relations) {
+      const other = byIdentifier.get(r.relatedIssueId);
+      if (r.type === "blocks" && other) {
+        linkOps.push({ kind: "ensureBlockedBy", id: `blockedby:${other.id}:${issue.id}`, issue: other.id, blocker: issue.id });
+      }
+    }
+  }
+
+  // ── Status: last, after assignees (which bump Backlog → Todo); duplicates after everything else ──
+  const stateOps: Op[] = [];
+  const dupOps: Op[] = [];
+  for (const issue of issues) {
+    const target = targetState(issue, byIdentifier);
+    const op: Op = { kind: "ensureState", id: `state:${issue.id}`, issue: issue.id, target };
+    const existing = state?.issues.get(issue.id);
+    // Closed issues can be verified from the list response; open ones may still need a status write.
+    if (existing && target.state === "closed" && existing.state === "closed" && existing.stateReason === target.stateReason) continue;
+    (target.duplicateOf ? dupOps : stateOps).push(op);
+  }
+
+  for (const op of [
+    ...labelOps.values(),
+    ...milestoneOps.values(),
+    ...attachmentOps,
+    ...issueOps,
+    ...linkOps,
+    ...bodyOps,
+    ...stateOps,
+    ...dupOps,
+  ]) push(op);
+
+  if (config.statusMode === "auto") {
+    warnings.push({ code: "status-detection", message: "Native issue status (public preview) will be tried on the first status write; if the repo rejects it, open/closed + state_reason + a label is used instead" });
+  }
+
+  const counts: Record<string, number> = {};
+  for (const op of ops) counts[op.kind] = (counts[op.kind] ?? 0) + 1;
+  const writes = ops.reduce((n, op) => n + writesFor(op), 0);
+  const { perHour, perMinute } = config.writeBudget;
+  return {
+    version: 1,
+    createdAt: input.now,
+    target: { owner: config.owner, repo: config.repo },
+    ops,
+    warnings,
+    counts,
+    writes,
+    eta: { hours: etaHours(writes, perMinute, perHour), perHour, perMinute },
+  };
+}
+
+export function targetState(issue: LinearIssue, byIdentifier: Map<string, LinearIssue>): TargetState {
+  const dup = issue.relations.find((r) => r.type === "duplicate" && byIdentifier.has(r.relatedIssueId));
+  const base = { linearStateName: issue.state.name, duplicateOf: null as string | null };
+  if (dup && (issue.state.type === "canceled" || issue.state.type === "completed")) {
+    return { ...base, state: "closed", stateReason: "duplicate", status: "Duplicate", duplicateOf: byIdentifier.get(dup.relatedIssueId)!.id };
+  }
+  const t = issue.state.type;
+  const open = (status: NativeStatus): TargetState => ({ ...base, state: "open", stateReason: null, status });
+  switch (t) {
+    case "triage":
+    case "backlog":
+      return open("Backlog");
+    case "unstarted":
+      return open("Todo");
+    case "started":
+      return open(/review/i.test(issue.state.name) ? "In review" : "In progress");
+    case "completed":
+      return { ...base, state: "closed", stateReason: "completed", status: "Done" };
+    case "canceled":
+      return { ...base, state: "closed", stateReason: "not_planned", status: "Not planned" };
+  }
+}
+
+function safeFilename(name: string): string {
+  const cleaned = name.replace(/[\u0000-\u001f/\\:*?"<>|]+/g, "_").replace(/^\.+/, "_").slice(0, 120);
+  return cleaned || "file";
+}
+
+/**
+ * Lower bound on wall-clock time under sliding per-minute and per-hour windows:
+ * each hour's batch of `perHour` writes drains at `perMinute`. (Request latency
+ * and any rate limiting GitHub imposes on top come on top of this.)
+ */
+export function etaHours(writes: number, perMinute: number, perHour: number): number {
+  if (writes <= 0) return 0;
+  const fullHours = Math.floor((writes - 1) / perHour);
+  const lastBatch = writes - fullHours * perHour;
+  return fullHours + Math.ceil(lastBatch / perMinute - 1) / 60;
+}

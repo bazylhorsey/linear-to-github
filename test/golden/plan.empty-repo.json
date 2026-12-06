@@ -1,0 +1,316 @@
+{
+  "version": 1,
+  "createdAt": "2026-12-01T00:00:00.000Z",
+  "target": {
+    "owner": "acme",
+    "repo": "app"
+  },
+  "ops": [
+    {
+      "kind": "ensureLabel",
+      "id": "label:area/frontend",
+      "name": "Area/Frontend",
+      "color": "4ea7fc",
+      "description": ""
+    },
+    {
+      "kind": "ensureLabel",
+      "id": "label:priority: high",
+      "name": "priority: high",
+      "color": "d93f0b",
+      "description": ""
+    },
+    {
+      "kind": "ensureLabel",
+      "id": "label:estimate: 5",
+      "name": "estimate: 5",
+      "color": "ededed",
+      "description": ""
+    },
+    {
+      "kind": "ensureLabel",
+      "id": "label:cycle: eng 7",
+      "name": "cycle: ENG 7",
+      "color": "0e8a16",
+      "description": ""
+    },
+    {
+      "kind": "ensureLabel",
+      "id": "label:bug",
+      "name": "Bug",
+      "color": "eb5757",
+      "description": "Something broke"
+    },
+    {
+      "kind": "ensureLabel",
+      "id": "label:priority: urgent",
+      "name": "priority: urgent",
+      "color": "b60205",
+      "description": ""
+    },
+    {
+      "kind": "ensureLabel",
+      "id": "label:priority: low",
+      "name": "priority: low",
+      "color": "c5def5",
+      "description": ""
+    },
+    {
+      "kind": "ensureLabel",
+      "id": "label:estimate: 1",
+      "name": "estimate: 1",
+      "color": "ededed",
+      "description": ""
+    },
+    {
+      "kind": "ensureMilestone",
+      "id": "milestone:Launch",
+      "title": "Launch",
+      "description": "v1 launch",
+      "dueOn": "2026-12-01",
+      "closed": false
+    },
+    {
+      "kind": "ensureAttachmentRepo",
+      "id": "attachments:repo",
+      "name": "app-attachments"
+    },
+    {
+      "kind": "ensureFiles",
+      "id": "files:0",
+      "files": [
+        {
+          "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+          "path": "1111111111111111111111111111111111111111111111111111111111111111/screen.png",
+          "size": 2048
+        },
+        {
+          "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+          "path": "2222222222222222222222222222222222222222222222222222222222222222/trace.txt",
+          "size": 12
+        }
+      ]
+    },
+    {
+      "kind": "ensureIssue",
+      "id": "issue:00000000-0000-4000-8000-000000000001",
+      "linearId": "00000000-0000-4000-8000-000000000001",
+      "identifier": "ENG-1",
+      "title": "Epic: login revamp",
+      "body": "Parent of {{l2g:ref:00000000-0000-4000-8000-000000000002:ENG-2}}. Blocked work tracked in {{l2g:ref:00000000-0000-4000-8000-000000000003:ENG-3}} (created later).\n\nSee {{l2g:url:00000000-0000-4000-8000-000000000003:https%3A%2F%2Flinear.app%2Facme%2Fissue%2FENG-3%2Ffix-thing}} for detail. cc Bob Roe\n\n```\nENG-2 inside code stays\n```\n\n![screenshot](https://github.com/acme/app-attachments/blob/HEAD/1111111111111111111111111111111111111111111111111111111111111111/screen.png?raw=true)\n\n---\n\n<sub>Migrated from Linear [ENG-1](https://linear.app/acme/issue/ENG-1/epic-login-revamp) · opened by Alice Doe on 2026-01-01 · due 2026-12-01 · related: {{l2g:ref:00000000-0000-4000-8000-000000000004:ENG-4}}</sub>\n\n<!-- linear:00000000-0000-4000-8000-000000000001 -->",
+      "labels": [
+        "Area/Frontend",
+        "priority: high",
+        "estimate: 5",
+        "cycle: ENG 7"
+      ],
+      "assignees": [
+        "alice-gh"
+      ],
+      "milestone": "Launch"
+    },
+    {
+      "kind": "ensureComment",
+      "id": "comment:00000000-0000-4000-8000-0000000000c1",
+      "linearId": "00000000-0000-4000-8000-0000000000c1",
+      "issue": "00000000-0000-4000-8000-000000000001",
+      "body": "<sub>Bob Roe commented on Linear on 2026-01-01</sub>\n\nKicking this off. Depends on {{l2g:ref:00000000-0000-4000-8000-000000000003:ENG-3}}.\n\n<!-- linear:00000000-0000-4000-8000-0000000000c1 -->"
+    },
+    {
+      "kind": "ensureComment",
+      "id": "comment:00000000-0000-4000-8000-0000000000c2",
+      "linearId": "00000000-0000-4000-8000-0000000000c2",
+      "issue": "00000000-0000-4000-8000-000000000001",
+      "body": "<sub>Carol Poe commented on Linear on 2026-01-01 (thread reply)</sub>\n\nSounds good Alice Doe\n\n<!-- linear:00000000-0000-4000-8000-0000000000c2 -->"
+    },
+    {
+      "kind": "ensureIssue",
+      "id": "issue:00000000-0000-4000-8000-000000000002",
+      "linearId": "00000000-0000-4000-8000-000000000002",
+      "identifier": "ENG-2",
+      "title": "Password reset email",
+      "body": "Child of {{l2g:ref:00000000-0000-4000-8000-000000000001:ENG-1}}.\n\n---\n\n<sub>Migrated from Linear [ENG-2](https://linear.app/acme/issue/ENG-2/password-reset-email) · opened by Bob Roe on 2026-01-02</sub>\n\n<!-- linear:00000000-0000-4000-8000-000000000002 -->",
+      "labels": [
+        "Bug"
+      ],
+      "assignees": [],
+      "milestone": null
+    },
+    {
+      "kind": "ensureIssue",
+      "id": "issue:00000000-0000-4000-8000-000000000003",
+      "linearId": "00000000-0000-4000-8000-000000000003",
+      "identifier": "ENG-3",
+      "title": "Fix session store",
+      "body": "---\n\n<sub>Migrated from Linear [ENG-3](https://linear.app/acme/issue/ENG-3/fix-session-store) · opened by Alice Doe on 2026-01-03</sub>\n\n<!-- linear:00000000-0000-4000-8000-000000000003 -->",
+      "labels": [
+        "priority: urgent"
+      ],
+      "assignees": [
+        "bob-gh"
+      ],
+      "milestone": "Launch"
+    },
+    {
+      "kind": "ensureComment",
+      "id": "comment:00000000-0000-4000-8000-0000000000c3",
+      "linearId": "00000000-0000-4000-8000-0000000000c3",
+      "issue": "00000000-0000-4000-8000-000000000003",
+      "body": "<sub>Sentry commented on Linear on 2026-01-03</sub>\n\nLog: ![log](https://github.com/acme/app-attachments/blob/HEAD/2222222222222222222222222222222222222222222222222222222222222222/trace.txt?raw=true)\n\n<!-- linear:00000000-0000-4000-8000-0000000000c3 -->"
+    },
+    {
+      "kind": "ensureIssue",
+      "id": "issue:00000000-0000-4000-8000-000000000004",
+      "linearId": "00000000-0000-4000-8000-000000000004",
+      "identifier": "ENG-4",
+      "title": "Fix session store (again)",
+      "body": "Same as {{l2g:ref:00000000-0000-4000-8000-000000000003:ENG-3}}\n\n---\n\n<sub>Migrated from Linear [ENG-4](https://linear.app/acme/issue/ENG-4/fix-session-store-again) · opened by Carol Poe on 2026-01-04</sub>\n\n<!-- linear:00000000-0000-4000-8000-000000000004 -->",
+      "labels": [],
+      "assignees": [],
+      "milestone": null
+    },
+    {
+      "kind": "ensureIssue",
+      "id": "issue:00000000-0000-4000-8000-000000000005",
+      "linearId": "00000000-0000-4000-8000-000000000005",
+      "identifier": "ENG-5",
+      "title": "Won't do",
+      "body": "Dropped.\n\n---\n\n<sub>Migrated from Linear [ENG-5](https://linear.app/acme/issue/ENG-5/wont-do) · opened by Alice Doe on 2026-01-05</sub>\n\n<!-- linear:00000000-0000-4000-8000-000000000005 -->",
+      "labels": [
+        "priority: low",
+        "estimate: 1"
+      ],
+      "assignees": [],
+      "milestone": null
+    },
+    {
+      "kind": "ensureSubIssue",
+      "id": "subissue:00000000-0000-4000-8000-000000000002",
+      "parent": "00000000-0000-4000-8000-000000000001",
+      "child": "00000000-0000-4000-8000-000000000002"
+    },
+    {
+      "kind": "ensureBlockedBy",
+      "id": "blockedby:00000000-0000-4000-8000-000000000001:00000000-0000-4000-8000-000000000003",
+      "issue": "00000000-0000-4000-8000-000000000001",
+      "blocker": "00000000-0000-4000-8000-000000000003"
+    },
+    {
+      "kind": "ensureIssueBody",
+      "id": "body:00000000-0000-4000-8000-000000000001",
+      "issue": "00000000-0000-4000-8000-000000000001",
+      "body": "Parent of {{l2g:ref:00000000-0000-4000-8000-000000000002:ENG-2}}. Blocked work tracked in {{l2g:ref:00000000-0000-4000-8000-000000000003:ENG-3}} (created later).\n\nSee {{l2g:url:00000000-0000-4000-8000-000000000003:https%3A%2F%2Flinear.app%2Facme%2Fissue%2FENG-3%2Ffix-thing}} for detail. cc Bob Roe\n\n```\nENG-2 inside code stays\n```\n\n![screenshot](https://github.com/acme/app-attachments/blob/HEAD/1111111111111111111111111111111111111111111111111111111111111111/screen.png?raw=true)\n\n---\n\n<sub>Migrated from Linear [ENG-1](https://linear.app/acme/issue/ENG-1/epic-login-revamp) · opened by Alice Doe on 2026-01-01 · due 2026-12-01 · related: {{l2g:ref:00000000-0000-4000-8000-000000000004:ENG-4}}</sub>\n\n<!-- linear:00000000-0000-4000-8000-000000000001 -->"
+    },
+    {
+      "kind": "ensureCommentBody",
+      "id": "commentbody:00000000-0000-4000-8000-0000000000c1",
+      "comment": "00000000-0000-4000-8000-0000000000c1",
+      "body": "<sub>Bob Roe commented on Linear on 2026-01-01</sub>\n\nKicking this off. Depends on {{l2g:ref:00000000-0000-4000-8000-000000000003:ENG-3}}.\n\n<!-- linear:00000000-0000-4000-8000-0000000000c1 -->"
+    },
+    {
+      "kind": "ensureIssueBody",
+      "id": "body:00000000-0000-4000-8000-000000000002",
+      "issue": "00000000-0000-4000-8000-000000000002",
+      "body": "Child of {{l2g:ref:00000000-0000-4000-8000-000000000001:ENG-1}}.\n\n---\n\n<sub>Migrated from Linear [ENG-2](https://linear.app/acme/issue/ENG-2/password-reset-email) · opened by Bob Roe on 2026-01-02</sub>\n\n<!-- linear:00000000-0000-4000-8000-000000000002 -->"
+    },
+    {
+      "kind": "ensureIssueBody",
+      "id": "body:00000000-0000-4000-8000-000000000004",
+      "issue": "00000000-0000-4000-8000-000000000004",
+      "body": "Same as {{l2g:ref:00000000-0000-4000-8000-000000000003:ENG-3}}\n\n---\n\n<sub>Migrated from Linear [ENG-4](https://linear.app/acme/issue/ENG-4/fix-session-store-again) · opened by Carol Poe on 2026-01-04</sub>\n\n<!-- linear:00000000-0000-4000-8000-000000000004 -->"
+    },
+    {
+      "kind": "ensureState",
+      "id": "state:00000000-0000-4000-8000-000000000001",
+      "issue": "00000000-0000-4000-8000-000000000001",
+      "target": {
+        "linearStateName": "In Review",
+        "duplicateOf": null,
+        "state": "open",
+        "stateReason": null,
+        "status": "In review"
+      }
+    },
+    {
+      "kind": "ensureState",
+      "id": "state:00000000-0000-4000-8000-000000000002",
+      "issue": "00000000-0000-4000-8000-000000000002",
+      "target": {
+        "linearStateName": "Done",
+        "duplicateOf": null,
+        "state": "closed",
+        "stateReason": "completed",
+        "status": "Done"
+      }
+    },
+    {
+      "kind": "ensureState",
+      "id": "state:00000000-0000-4000-8000-000000000003",
+      "issue": "00000000-0000-4000-8000-000000000003",
+      "target": {
+        "linearStateName": "Backlog",
+        "duplicateOf": null,
+        "state": "open",
+        "stateReason": null,
+        "status": "Backlog"
+      }
+    },
+    {
+      "kind": "ensureState",
+      "id": "state:00000000-0000-4000-8000-000000000005",
+      "issue": "00000000-0000-4000-8000-000000000005",
+      "target": {
+        "linearStateName": "Canceled",
+        "duplicateOf": null,
+        "state": "closed",
+        "stateReason": "not_planned",
+        "status": "Not planned"
+      }
+    },
+    {
+      "kind": "ensureState",
+      "id": "state:00000000-0000-4000-8000-000000000004",
+      "issue": "00000000-0000-4000-8000-000000000004",
+      "target": {
+        "linearStateName": "Duplicate",
+        "duplicateOf": "00000000-0000-4000-8000-000000000003",
+        "state": "closed",
+        "stateReason": "duplicate",
+        "status": "Duplicate"
+      }
+    }
+  ],
+  "warnings": [
+    {
+      "code": "attachments-access",
+      "message": "Will create acme/app-attachments with the same visibility as app. Collaborator/team access is not copied; grant it to match the main repo."
+    },
+    {
+      "code": "unmapped-user",
+      "message": "Linear user \"Carol Poe\" (carol@acme.test) has no GitHub login in userMap; their issues will be unassigned"
+    },
+    {
+      "code": "status-detection",
+      "message": "Native issue status (public preview) will be tried on the first status write; if the repo rejects it, open/closed + state_reason + a label is used instead"
+    }
+  ],
+  "counts": {
+    "ensureLabel": 8,
+    "ensureMilestone": 1,
+    "ensureAttachmentRepo": 1,
+    "ensureFiles": 1,
+    "ensureIssue": 5,
+    "ensureComment": 3,
+    "ensureSubIssue": 1,
+    "ensureBlockedBy": 1,
+    "ensureIssueBody": 3,
+    "ensureCommentBody": 1,
+    "ensureState": 5
+  },
+  "writes": 34,
+  "eta": {
+    "hours": 0,
+    "perHour": 500,
+    "perMinute": 80
+  }
+}

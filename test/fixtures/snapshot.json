@@ -1,0 +1,89 @@
+{
+  "version": 1,
+  "extractedAt": "2026-11-01T00:00:00.000Z",
+  "organization": { "urlKey": "acme", "name": "Acme" },
+  "users": [
+    { "id": "u-alice", "name": "Alice Doe", "displayName": "alice", "email": "alice@acme.test" },
+    { "id": "u-bob", "name": "Bob Roe", "displayName": "bob", "email": "bob@acme.test" },
+    { "id": "u-carol", "name": "Carol Poe", "displayName": "carol", "email": "carol@acme.test" }
+  ],
+  "labels": [
+    { "id": "l-bug", "name": "Bug", "color": "#EB5757", "description": "Something broke", "parentName": null },
+    { "id": "l-fe", "name": "Frontend", "color": "#4EA7FC", "description": null, "parentName": "Area" }
+  ],
+  "projects": [
+    { "name": "Launch", "description": "v1 launch", "targetDate": "2026-12-01", "state": "started" }
+  ],
+  "cycles": [
+    { "teamKey": "ENG", "number": 7, "name": null, "endsAt": "2026-10-15T00:00:00.000Z" }
+  ],
+  "issues": [
+    {
+      "id": "00000000-0000-4000-8000-000000000001", "identifier": "ENG-1", "number": 1, "teamKey": "ENG",
+      "title": "Epic: login revamp",
+      "description": "Parent of ENG-2. Blocked work tracked in ENG-3 (created later).\n\nSee https://linear.app/acme/issue/ENG-3/fix-thing for detail. cc @bob\n\n```\nENG-2 inside code stays\n```\n\n![screenshot](https://uploads.linear.app/aaaa/bbbb/screen.png)",
+      "url": "https://linear.app/acme/issue/ENG-1/epic-login-revamp",
+      "createdAt": "2026-01-01T10:00:00.000Z", "completedAt": null, "canceledAt": null, "archivedAt": null,
+      "priority": 2, "estimate": 5, "dueDate": "2026-12-01",
+      "state": { "name": "In Review", "type": "started" },
+      "creatorId": "u-alice", "assigneeId": "u-alice",
+      "labelIds": ["l-fe"], "parentId": null, "projectName": "Launch", "cycle": { "number": 7, "name": null },
+      "relations": [{ "type": "related", "relatedIssueId": "ENG-4" }],
+      "comments": [
+        { "id": "00000000-0000-4000-8000-0000000000c1", "body": "Kicking this off. Depends on ENG-3.", "createdAt": "2026-01-01T11:00:00.000Z", "userId": "u-bob", "externalAuthor": null, "parentId": null },
+        { "id": "00000000-0000-4000-8000-0000000000c2", "body": "Sounds good @alice", "createdAt": "2026-01-01T12:00:00.000Z", "userId": "u-carol", "externalAuthor": null, "parentId": "00000000-0000-4000-8000-0000000000c1" }
+      ]
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000002", "identifier": "ENG-2", "number": 2, "teamKey": "ENG",
+      "title": "Password reset email", "description": "Child of ENG-1.",
+      "url": "https://linear.app/acme/issue/ENG-2/password-reset-email",
+      "createdAt": "2026-01-02T10:00:00.000Z", "completedAt": "2026-02-01T00:00:00.000Z", "canceledAt": null, "archivedAt": "2026-05-01T00:00:00.000Z",
+      "priority": 0, "estimate": null, "dueDate": null,
+      "state": { "name": "Done", "type": "completed" },
+      "creatorId": "u-bob", "assigneeId": "u-carol",
+      "labelIds": ["l-bug"], "parentId": "00000000-0000-4000-8000-000000000001", "projectName": null, "cycle": null,
+      "relations": [], "comments": []
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000003", "identifier": "ENG-3", "number": 3, "teamKey": "ENG",
+      "title": "Fix session store", "description": null,
+      "url": "https://linear.app/acme/issue/ENG-3/fix-session-store",
+      "createdAt": "2026-01-03T10:00:00.000Z", "completedAt": null, "canceledAt": null, "archivedAt": null,
+      "priority": 1, "estimate": null, "dueDate": null,
+      "state": { "name": "Backlog", "type": "backlog" },
+      "creatorId": "u-alice", "assigneeId": "u-bob",
+      "labelIds": [], "parentId": null, "projectName": "Launch", "cycle": null,
+      "relations": [{ "type": "blocks", "relatedIssueId": "ENG-1" }],
+      "comments": [
+        { "id": "00000000-0000-4000-8000-0000000000c3", "body": "Log: ![log](https://uploads.linear.app/cccc/dddd/trace.txt)", "createdAt": "2026-01-03T11:00:00.000Z", "userId": null, "externalAuthor": "Sentry", "parentId": null }
+      ]
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000004", "identifier": "ENG-4", "number": 4, "teamKey": "ENG",
+      "title": "Fix session store (again)", "description": "Same as ENG-3",
+      "url": "https://linear.app/acme/issue/ENG-4/fix-session-store-again",
+      "createdAt": "2026-01-04T10:00:00.000Z", "completedAt": null, "canceledAt": "2026-01-05T00:00:00.000Z", "archivedAt": null,
+      "priority": 0, "estimate": null, "dueDate": null,
+      "state": { "name": "Duplicate", "type": "canceled" },
+      "creatorId": "u-carol", "assigneeId": null,
+      "labelIds": [], "parentId": null, "projectName": null, "cycle": null,
+      "relations": [{ "type": "duplicate", "relatedIssueId": "ENG-3" }], "comments": []
+    },
+    {
+      "id": "00000000-0000-4000-8000-000000000005", "identifier": "ENG-5", "number": 5, "teamKey": "ENG",
+      "title": "Won't do", "description": "Dropped.",
+      "url": "https://linear.app/acme/issue/ENG-5/wont-do",
+      "createdAt": "2026-01-05T10:00:00.000Z", "completedAt": null, "canceledAt": "2026-01-06T00:00:00.000Z", "archivedAt": null,
+      "priority": 4, "estimate": 1, "dueDate": null,
+      "state": { "name": "Canceled", "type": "canceled" },
+      "creatorId": "u-alice", "assigneeId": null,
+      "labelIds": [], "parentId": null, "projectName": null, "cycle": null,
+      "relations": [], "comments": []
+    }
+  ],
+  "files": [
+    { "url": "https://uploads.linear.app/aaaa/bbbb/screen.png", "sha256": "1111111111111111111111111111111111111111111111111111111111111111", "filename": "screen.png", "size": 2048, "contentType": "image/png" },
+    { "url": "https://uploads.linear.app/cccc/dddd/trace.txt", "sha256": "2222222222222222222222222222222222222222222222222222222222222222", "filename": "trace.txt", "size": 12, "contentType": "text/plain" }
+  ]
+}
