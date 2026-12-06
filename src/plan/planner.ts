@@ -158,7 +158,7 @@ export function plan(input: PlanInput): Plan {
   const flush = () => {
     if (batch.length) {
       const digest = createHash("sha256").update(batch.map((f) => f.path).join("\n")).digest("hex").slice(0, 16);
-      attachmentOps.push({ kind: "ensureFiles", id: `files:${digest}`, files: batch });
+      attachmentOps.push({ kind: "ensureFiles", id: `files:${digest}`, repo: config.attachmentsRepo, files: batch });
     }
     batch = [];
     batchBytes = 0;

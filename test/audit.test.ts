@@ -157,6 +157,20 @@ describe("attachments", () => {
     expect(own.createdRepos).toHaveLength(1);
   });
 
+  it("uploads into a different, existing attachments repo after attachmentsRepo is changed", async () => {
+    const gh = new FakeGitHub();
+    const journal = memoryJournal();
+    await migrate(gh, journal);
+    gh.addRepo("shared-files", true); // already exists, e.g. created by an admin
+    const s = fixture();
+    s.issues.push({ ...s.issues[1]!, id: "20000000-0000-4000-8000-000000000001", identifier: "ENG-9", number: 9, title: "Added after the switch", description: "![x](https://uploads.linear.app/aaaa/bbbb/screen.png)", parentId: null, labelIds: [], comments: [], createdAt: "2026-03-01T00:00:00.000Z" });
+
+    const { result } = await migrate(gh, journal, testConfig({ attachmentsRepo: "shared-files" }), s);
+    expect(result.failures).toEqual([]);
+    expect(byTitle(gh)["Added after the switch"]!.body).toContain("/shared-files/blob/HEAD/1111");
+    expect([...gh.repos.get("shared-files")!.files!.keys()]).toContain(`${"1".repeat(64)}/screen.png`);
+  });
+
   it("keeps emoji filenames intact when shortening them", () => {
     const s = fixture();
     s.files[0]!.filename = "😀".repeat(200) + ".png";

@@ -165,11 +165,11 @@ export async function apply(o: ApplyOptions): Promise<ApplyResult> {
 
       case "ensureFiles": {
         const paths = state.attachmentPaths;
-        if (!paths) throw new OpError(`attachments repo ${config.attachmentsRepo} does not exist`);
+        if (!paths) throw new OpError(`attachments repo ${op.repo} does not exist`);
         const missing = op.files.filter((f) => !paths.has(f.path));
         if (missing.length === 0) return { writes: 0 };
         await writer.commitFiles(
-          config.attachmentsRepo,
+          op.repo,
           missing.map((f) => ({ path: f.path, content: o.readFile(f.sha256) })),
           `Add ${missing.length} attachment(s) migrated from Linear`,
         );
